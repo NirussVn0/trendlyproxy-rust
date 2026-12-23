@@ -756,6 +756,93 @@ mod tests {
         .unwrap()
     }
 
+    // Only oversized ingress has this transport-level exception. Closing
+    // without consuming pending receive bytes can reset TCP (RFC 9293
+    // section 3.6.1), losing some or all of the attempted 400. Require any
+    // received bytes to match the exact refusal, and termination within the
+    // deadline. The real relay fixture separately proves pre-selection
+    // rejection and no destination connection.
+    async fn oversized_refusal(reader: &mut (impl AsyncReadExt + Unpin)) -> io::Result<()> {
+        const REFUSAL: &[u8] =
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        timeout(Duration::from_secs(2), async {
+            let mut offset = 0;
+            let mut chunk = [0; 64];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) => return Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+                    Err(err) => return Err(err),
+                    Ok(n) => {
+                        if !REFUSAL[offset..].starts_with(&chunk[..n]) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected bytes in oversized rejection",
+                            ));
+                        }
+                        offset += n;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    struct ReadError(io::ErrorKind);
+    impl tokio::io::AsyncRead for ReadError {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(self.0.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_refusal_accepts_transport_reset_or_eof() {
+        // Deterministically simulate the CI symptom and verify the narrow
+        // exception does not accept successful or conflicting responses.
+        let response =
+            b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        for prefix in [&response[..0], &response[..12], &response[..]] {
+            oversized_refusal(&mut prefix.chain(ReadError(io::ErrorKind::ConnectionReset)))
+                .await
+                .unwrap();
+            let mut reader = prefix;
+            oversized_refusal(&mut reader).await.unwrap();
+        }
+        for wrong in [
+            b"HTTP/1.1 200 OK\r\n\r\n".as_slice(),
+            b"HTTP/1.1 405",
+            b"HTTP/1.1 400 Other",
+        ] {
+            assert_eq!(
+                oversized_refusal(&mut wrong.chain(ReadError(io::ErrorKind::ConnectionReset)))
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        let extra = [response.as_slice(), b"X"].concat();
+        assert_eq!(
+            oversized_refusal(&mut extra.as_slice())
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            oversized_refusal(&mut ReadError(io::ErrorKind::BrokenPipe))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
     async fn socks_greet(stream: &mut TcpStream) {
         stream.write_all(&[5, 1, 0]).await.unwrap();
         assert_eq!(bytes::<2>(stream).await, [5, 0]);
@@ -994,14 +1081,42 @@ mod tests {
     }
     #[tokio::test]
     async fn oversized_headers_and_forward_http_are_rejected_before_selection() {
-        let (client, worker) = session(Protocol::HttpConnect, || panic!("oversize")).await;
-        let mut client = BufReader::new(client);
-        let mut request = b"CONNECT test.invalid:443 HTTP/1.1\r\nX-Big: ".to_vec();
-        request.resize(MAX_HEADER_BYTES + 1, b'z');
-        request.extend_from_slice(b"\r\n\r\n");
-        client.write_all(&request).await.unwrap();
-        assert!(header(&mut client).await.starts_with("HTTP/1.1 400 "));
-        assert!(finished(worker).await.is_err());
+        let canary = listener().await;
+        let dest = canary.local_addr().unwrap();
+        for total in [
+            MAX_HEADER_BYTES + 1,
+            MAX_HEADER_BYTES + PROXY_BUFFER_BYTES + 1,
+        ] {
+            // Queue the complete oversized input before starting the parser,
+            // so rejection cannot race the fixture's own write_all.
+            let front = listener().await;
+            let mut client = TcpStream::connect(front.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = front.accept().await.unwrap();
+            let mut request = format!("CONNECT {dest} HTTP/1.1\r\nX-Big: ").into_bytes();
+            request.resize(total - 4, b'z');
+            request.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(request.len(), total);
+            timeout(Duration::from_secs(2), client.write_all(&request))
+                .await
+                .unwrap()
+                .unwrap();
+            let worker = tokio::spawn(serve_session(server, Protocol::HttpConnect, || async {
+                panic!("oversize must not reach selection")
+            }));
+            oversized_refusal(&mut client).await.unwrap();
+            assert_eq!(
+                finished(worker).await.unwrap_err().to_string(),
+                "invalid HTTP CONNECT request"
+            );
+        }
+        assert!(
+            timeout(Duration::from_millis(50), canary.accept())
+                .await
+                .is_err()
+        );
+
         let (client, worker) = session(Protocol::HttpConnect, || panic!("forward")).await;
         let mut client = BufReader::new(client);
         client
@@ -1010,6 +1125,27 @@ mod tests {
             .unwrap();
         assert!(header(&mut client).await.starts_with("HTTP/1.1 405 "));
         assert!(finished(worker).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn exactly_maximum_http_header_is_not_rejected_as_oversized() {
+        let (client, worker) = session(Protocol::HttpConnect, || None).await;
+        let mut client = BufReader::new(client);
+        let mut request = b"CONNECT test.invalid:443 HTTP/1.1\r\nX-Big: ".to_vec();
+        request.resize(MAX_HEADER_BYTES - 4, b'z');
+        request.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(request.len(), MAX_HEADER_BYTES);
+        timeout(Duration::from_secs(2), client.write_all(&request))
+            .await
+            .unwrap()
+            .unwrap();
+        // A syntactically valid exact-limit request reaches selection; None
+        // must return a full 503, not be treated as an oversized header.
+        assert!(header(&mut client).await.starts_with("HTTP/1.1 503 "));
+        assert_eq!(
+            finished(worker).await.unwrap_err().to_string(),
+            "no eligible upstream proxy"
+        );
     }
 
     #[tokio::test]

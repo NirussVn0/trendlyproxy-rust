@@ -131,7 +131,10 @@ group to change ports. WireGuard IDs and custom IDs are distinct:
 For a regular client, configure SOCKS5 with remote hostname resolution
 (`socks5h://127.0.0.1:22000`) or HTTP CONNECT
 (`http://127.0.0.1:22001`). If all eligible proxies fail, the group refuses
-new requests, never tries the destination on the host. A client itself must
+new requests, never tries the destination on the host. HTTP CONNECT headers
+are limited to 8192 bytes; for oversized headers, the relay attempts 400 and
+closes promptly without consuming the remainder. A TCP reset or EOF may
+be observed instead of the complete response. A client itself must
 also be configured not to fallback to its own direct path.
 
 ## Safety and behavior
