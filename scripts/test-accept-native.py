@@ -2,8 +2,10 @@
 """Unit and process-boundary regressions for accept-native.py (no provider credentials)."""
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 import importlib.util
+import io
 import ipaddress
 import json
 from pathlib import Path
@@ -14,7 +16,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 path = Path(__file__).with_name("accept-native.py")
 spec = importlib.util.spec_from_file_location("trendproxy_accept", path)
@@ -145,6 +147,184 @@ class AcceptanceChecks(unittest.TestCase):
         wrong[4] = "127.0.0.1:20003"
         self.assertFalse(accept.matches_child(7, 7, engine, wrong, engine, root / "state", row, False))
 
+    def test_direct_child_inventory_includes_omitted_sibling_despite_expected_length(self):
+        def entries(path):
+            if path == Path("/proc/7/task"):
+                return iter([Path("/proc/7/task/7")])
+            self.assertEqual(path, Path("/proc"))
+            return iter(Path("/proc") / str(pid) for pid in (7, 10, 11, 12, 13))
+
+        def children(path, mode):
+            self.assertEqual(path, Path("/proc/7/task/7/children"))
+            self.assertEqual(mode, "rb")
+            # Looks sufficient for two expected children, but a third owned
+            # child was omitted from this non-atomic fast inventory.
+            return io.BytesIO(b"10 11")
+
+        def fields(pid):
+            return (7 if pid != 13 else 8, 123, 0, 1)
+
+        with patch.object(Path, "iterdir", entries), patch.object(Path, "open", children), \
+                patch.object(accept, "proc_fields", side_effect=fields):
+            self.assertEqual(accept.direct_children(7), {10, 11, 12})
+
+    def test_pending_inventory_never_allows_duplicate_or_missing_survivor(self):
+        root = Path("/tmp/accept-unit")
+        engine = root / "wgproxyrs"
+        fleet = accept.Fleet(root, root / "trendproxy", engine, None, False)
+        fleet.process = Mock(pid=7)
+        fleet.process.poll.return_value = None
+        rows = [
+            accept.Row("alpha", 20000, 20001, 20002, "running", True),
+            accept.Row("beta", 20003, 20004, 20005, "running", True),
+        ]
+
+        def args(row):
+            return engine, [
+                str(engine), "--config", str(fleet.state / "configs" / (row.id + ".conf")),
+                "--bind", f"127.0.0.1:{row.socks}", "--http-bind", f"127.0.0.1:{row.http}",
+                "--info-bind", f"127.0.0.1:{row.info}",
+            ]
+
+        argv = {10: args(rows[0]), 11: args(rows[1]), 12: args(rows[0])}
+        with patch.object(accept, "proc_fields", side_effect=lambda pid: (7, pid, 0, 1)), \
+                patch.object(accept, "child_argv", side_effect=argv.__getitem__), \
+                patch.object(accept.os, "pidfd_open", side_effect=lambda pid: pid + 100), \
+                patch.object(accept.os, "close"), patch.object(accept, "exited", return_value=False):
+            with patch.object(accept, "direct_children", return_value=[11]):
+                with fleet.engines(rows, pending="alpha") as owned:
+                    self.assertEqual(set(owned), {"beta"})
+                with self.assertRaisesRegex(accept.Failed, "could not prove"):
+                    with fleet.engines(rows):
+                        self.fail("normal inventory must not accept missing alpha")
+            with patch.object(accept, "direct_children", return_value=[10]):
+                with self.assertRaisesRegex(accept.Failed, "could not prove"):
+                    with fleet.engines(rows, pending="alpha"):
+                        self.fail("missing beta must never pend")
+            with patch.object(accept, "direct_children", return_value=[10, 11, 12]):
+                with self.assertRaisesRegex(accept.Failed, "more than one"):
+                    with fleet.engines(rows, pending="alpha"):
+                        self.fail("duplicate alpha must never pend")
+
+            # An additional engine using alpha's config but different ports
+            # must not be hidden just because it fails the exact argv match.
+            argv[12][1][4] = "127.0.0.1:20006"
+            with patch.object(accept, "direct_children", return_value=[10, 11, 12]):
+                with self.assertRaisesRegex(accept.Failed, "unexpected owned engine"):
+                    with fleet.engines(rows, pending="alpha"):
+                        self.fail("unexpected extra engine must never be ignored")
+            # A short config validator legitimately belongs to the daemon.
+            argv[12] = (engine, [str(engine), "--config",
+                                str(fleet.state / "configs/alpha.conf"), "--check"])
+            with patch.object(accept, "direct_children", return_value=[10, 11, 12]):
+                with fleet.engines(rows) as owned:
+                    self.assertEqual(owned, {"alpha": (10, 110), "beta": (11, 111)})
+            argv[12] = None
+            with patch.object(accept, "direct_children", return_value=[10, 11, 12]):
+                with self.assertRaisesRegex(accept.Failed, "cannot identify live owned child"):
+                    with fleet.engines(rows):
+                        self.fail("an unidentifiable live child cannot rule out duplicates")
+                # A transient child that has actually exited need not prevent
+                # proving the two remaining identities; poll its pidfd, not a delay.
+                with patch.object(accept, "exited", side_effect=lambda fd, *_: fd == 112):
+                    with fleet.engines(rows) as owned:
+                        self.assertEqual(set(owned), {"alpha", "beta"})
+
+    def test_recovery_rejects_survivor_replacement_and_hard_inventory_error_without_retry(self):
+        rows = [
+            accept.Row("alpha", 20000, 20001, 20002, "running", True),
+            accept.Row("beta", 20003, 20004, 20005, "running", True),
+        ]
+        original = {"alpha": (10, 110), "beta": (11, 111)}
+
+        @contextmanager
+        def unrelated_replacement(_rows, pending):
+            self.assertEqual(pending, "alpha")
+            yield {"beta": (22, 122)}
+
+        @contextmanager
+        def duplicate(_rows, pending):
+            raise accept.Failed("more than one owned process for an instance")
+            yield
+
+        for inventory, message in (
+            (unrelated_replacement, "surviving engine changed identity"),
+            (duplicate, "more than one"),
+        ):
+            fleet = Mock()
+            fleet.rows.return_value = rows
+            fleet.engines.side_effect = inventory
+            with patch.object(accept, "exited", side_effect=lambda fd: fd == 110), \
+                    patch.object(accept.time, "sleep") as sleep:
+                with self.assertRaisesRegex(accept.Failed, message) as caught:
+                    with accept.wait_recovered(fleet, rows, rows[0], original):
+                        self.fail("recovery may not accept a replaced survivor or a duplicate")
+                self.assertNotIsInstance(caught.exception, accept.RecoveryTimeout)
+                fleet.engines.assert_called_once()
+                sleep.assert_not_called()
+
+    def test_real_engine_replacement_must_have_all_listeners_before_ready(self):
+        rows = [
+            accept.Row("alpha", 20000, 20001, 20002, "running", True, "up"),
+            accept.Row("beta", 20003, 20004, 20005, "running", True, "up"),
+        ]
+        original = {"alpha": (10, 110), "beta": (11, 111)}
+        replacement = {"alpha": (12, 112), "beta": (11, 111)}
+        @contextmanager
+        def inventory(_rows, pending):
+            self.assertEqual(pending, "alpha")
+            yield replacement
+        fleet = Mock()
+        fleet.fixture = False
+        fleet.rows.return_value = rows
+        fleet.engines.side_effect = inventory
+        with patch.object(accept, "exited", side_effect=lambda fd: fd == 110), \
+                patch.object(accept, "tcp_open", side_effect=[True, True, False, True, True, True]) as tcp, \
+                patch.object(accept.time, "sleep") as sleep:
+            with accept.wait_recovered(fleet, rows, rows[0], original, tunnel=True) as (_, owned):
+                self.assertEqual(owned, replacement)
+                self.assertEqual(fleet.rows.call_count, 2)
+                self.assertEqual([call.args[0] for call in tcp.call_args_list],
+                                 [20000, 20001, 20002, 20000, 20001, 20002])
+                sleep.assert_called_once()
+
+    def test_manual_fixture_fallback_requires_explicit_waiting_host_link(self):
+        rows = [
+            accept.Row("alpha", 20000, 20001, 20002, "running", True),
+            accept.Row("beta", 20003, 20004, 20005, "running", True),
+        ]
+        original = {"alpha": (10, 110), "beta": (11, 111)}
+
+        @contextmanager
+        def missing_target(_rows, pending):
+            self.assertEqual(pending, "alpha")
+            yield {"beta": (11, 111)}
+
+        for status, link, recovery, permit in (
+            ("running", "down", "waiting_host_link", False),
+            ("stopped", "unknown", "scheduled", False),
+            ("stopped", "down", "rate_limited", False),
+            ("stopped", "down", "waiting_host_link", True),
+        ):
+            with self.subTest(status=status, link=link, recovery=recovery):
+                fleet = Mock()
+                fleet.rows.return_value = [replace(rows[0], process=status, host_link=link,
+                                                  recovery=recovery), rows[1]]
+                fleet.engines.side_effect = missing_target
+                now = 100.0
+
+                def advance(duration):
+                    nonlocal now
+                    now += duration
+
+                with patch.object(accept, "exited", side_effect=lambda fd: fd == 110), \
+                        patch.object(accept.time, "monotonic", side_effect=lambda: now), \
+                        patch.object(accept.time, "sleep", side_effect=advance):
+                    with self.assertRaises(accept.RecoveryTimeout) as caught:
+                        with accept.wait_recovered(fleet, rows, rows[0], original, seconds=1):
+                            self.fail("missing target cannot be a successful recovery")
+                    self.assertIs(caught.exception.waiting_host_link, permit)
+
     def test_bounded_subprocess_does_not_echo_captured_output(self):
         code = 'import sys; sys.stdout.write("PRIVATE-CANARY" * 10000); sys.stderr.write("PRIVATE-CANARY")'
         with self.assertRaises(accept.Failed) as cm:
@@ -178,18 +358,24 @@ class AcceptanceChecks(unittest.TestCase):
                     rows.append(accept.Row(profile, *ports, "running", True))
 
             wrapper = """
-import json, signal, subprocess, sys, time
+import json, pathlib, signal, subprocess, sys, time
 stop = False
 def shutdown(_signum, _frame):
     global stop
     stop = True
 signal.signal(signal.SIGTERM, shutdown)
 children = []
+commands = json.loads(sys.argv[1])
+allow_replacement = pathlib.Path(sys.argv[2])
+replaced = False
 try:
-    for args in json.loads(sys.argv[1]):
+    for args in commands:
         children.append(subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     while not stop:
         for proc in children: proc.poll()
+        if not replaced and children[0].poll() is not None and allow_replacement.exists():
+            children.append(subprocess.Popen(commands[0], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            replaced = True
         time.sleep(0.02)
 finally:
     for proc in children:
@@ -203,8 +389,9 @@ finally:
                 for row in rows
             ]
             fleet = accept.Fleet(root, Path(sys.executable), engine, None, True)
+            permission = root / "allow-replacement"
             fleet.process = subprocess.Popen(
-                [sys.executable, "-c", wrapper, json.dumps(commands)],
+                [sys.executable, "-c", wrapper, json.dumps(commands), str(permission)],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
                 preexec_fn=accept.detach_guard(),
             )
@@ -216,11 +403,29 @@ finally:
                     time.sleep(0.04)
                 with fleet.engines(rows) as processes:
                     self.assertEqual(len(processes), 3)
-                    crashed, pid = accept.crash_isolation(fleet, rows, None, None)
+                    crashed, pid = accept.crash_isolation(fleet, rows, None, None, processes)
                     self.assertEqual(crashed.id, rows[0].id)
                     self.assertEqual(pid, processes[crashed.id][0])
                     self.assertTrue(accept.exited(processes[crashed.id][1]))
                     self.assertTrue(all(not accept.exited(processes[row.id][1]) for row in rows[1:]))
+                    observations = 0
+                    def cached_rows():
+                        nonlocal observations
+                        observations += 1
+                        # The daemon List can still show the pre-crash "running"
+                        # view. Keep the replacement impossible on the first list.
+                        if observations == 2:
+                            permission.touch()
+                        return rows
+                    with patch.object(fleet, "rows", side_effect=cached_rows):
+                        with accept.wait_recovered(fleet, rows, crashed, processes, seconds=6) as (recovered, replacement):
+                            self.assertEqual(recovered, rows)
+                            self.assertGreaterEqual(observations, 2)
+                            self.assertNotEqual(replacement[crashed.id][0], pid)
+                            self.assertEqual(
+                                [replacement[r.id][0] for r in rows[1:]],
+                                [processes[r.id][0] for r in rows[1:]],
+                            )
             finally:
                 fleet.shutdown(strict=False)
 

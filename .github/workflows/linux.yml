@@ -72,8 +72,44 @@ jobs:
       - name: Set user-local fixture temp
         shell: pwsh
         run: |
-          $temp = Join-Path $env:LOCALAPPDATA 'Temp\TrendProxy-CI'
-          New-Item -ItemType Directory -Force -Path $temp | Out-Null
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $temp = Join-Path $env:LOCALAPPDATA ('Temp\TrendProxy-CI-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $temp -ErrorAction Stop | Out-Null
+          # Only this new test fixture directory: explicitly set TokenUser
+          # owner, protected ACL and current user/SYSTEM FullControl. Never
+          # modify ancestors or relax the Rust verification policy.
+          $acl = [Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetOwner($identity.User)
+          $acl.SetAccessRuleProtection($true, $false)
+          $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+          foreach ($principal in @($identity.User, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+              $principal, [Security.AccessControl.FileSystemRights]::FullControl,
+              $inherit, [Security.AccessControl.PropagationFlags]::None,
+              [Security.AccessControl.AccessControlType]::Allow)
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $temp -AclObject $acl -ErrorAction Stop
+          # Sanitized diagnostic: only trusted categories and depth, never
+          # account names, actual user SIDs, profile paths or secrets.
+          $p = $temp
+          $depth = 0
+          $tokenOwner = if ($identity.Owner) { $identity.Owner.Value } else { '' }
+          while ($p -and $depth -lt 32) {
+            $sid = (Get-Acl -LiteralPath $p -ErrorAction Stop).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            $role = if ($sid -eq $identity.User.Value) { 'token-user' }
+              elseif ($sid -eq 'S-1-5-18') { 'SYSTEM' }
+              elseif ($sid -eq 'S-1-5-32-544') { 'Administrators' }
+              elseif ($sid -eq 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464') { 'TrustedInstaller' }
+              elseif ($sid -match '^S-1-5-21-[0-9]+-[0-9]+-[0-9]+-500$') { 'account-RID500' }
+              elseif ($sid -like 'S-1-5-80-*') { 'other-service' }
+              else { 'other' }
+            Write-Host ('ACL ancestor depth={0} principal={1} default-token-owner={2}' -f $depth,$role,($sid -eq $tokenOwner))
+            $parent = Split-Path -Parent $p
+            if (-not $parent -or $parent -eq $p) { break }
+            $p = $parent
+            $depth++
+          }
           "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Install pinned Rust MSVC

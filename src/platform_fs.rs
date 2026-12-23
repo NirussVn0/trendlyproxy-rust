@@ -209,6 +209,35 @@ enum AclPolicy {
     SourceFile,
 }
 
+// Windows Resource Protection (WRP) system objects can be owned by this OS
+// servicing principal. The SID is documented by Microsoft:
+// https://learn.microsoft.com/en-us/archive/msdn-magazine/2008/november/access-control-understanding-windows-file-and-registry-permissions
+// S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
+// Fixed binary layout, including 4-byte alignment for SID subauthorities.
+// Do not trust other service SIDs, translated display names or RID suffixes.
+#[repr(C)]
+struct TrustedInstallerSid {
+    revision: u8,
+    count: u8,
+    authority: [u8; 6],
+    subauthorities: [u32; 6],
+}
+
+static TRUSTED_INSTALLER_SID: TrustedInstallerSid = TrustedInstallerSid {
+    revision: 1,
+    count: 6,
+    authority: [0, 0, 0, 0, 0, 5],
+    subauthorities: [
+        80, 956008885, 3418522649, 1831038044, 1853292631, 2271478464,
+    ],
+};
+
+fn is_trusted_installer(sid: PSID) -> bool {
+    // SAFETY: caller validated sid; the static SID has the Win32 SID binary
+    // layout and correct alignment. EqualSid reads, but does not mutate, it.
+    unsafe { EqualSid(sid, (&raw const TRUSTED_INSTALLER_SID).cast_mut().cast()) != 0 }
+}
+
 fn check_acl(handle: RawHandle, object: SE_OBJECT_TYPE, policy: AclPolicy) -> io::Result<()> {
     let user = current_user()?;
     let mut owner = null_mut();
@@ -232,6 +261,19 @@ fn check_acl(handle: RawHandle, object: SE_OBJECT_TYPE, policy: AclPolicy) -> io
         return Err(io::Error::from_raw_os_error(status as i32));
     }
     let _guard = LocalAllocation(descriptor);
+    check_descriptor(user, owner, acl, descriptor, policy)
+}
+
+// Keep descriptor interpretation in one place so native tests can exercise
+// synthetic ownership/DACL combinations without altering real file ownership
+// or requiring administrator/TrustedInstaller impersonation.
+fn check_descriptor(
+    user: &UserIdentity,
+    owner: PSID,
+    acl: *mut ACL,
+    descriptor: PSECURITY_DESCRIPTOR,
+    policy: AclPolicy,
+) -> io::Result<()> {
     let private = matches!(policy, AclPolicy::PrivateDisk | AclPolicy::PrivatePipe);
     // SAFETY: GetSecurityInfo returns these descriptor-owned pointers.
     if owner.is_null()
@@ -247,11 +289,22 @@ fn check_acl(handle: RawHandle, object: SE_OBJECT_TYPE, policy: AclPolicy) -> io
         is_user(sid)
             || is_system(sid)
             || unsafe { IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0 }
+            || is_trusted_installer(sid)
     };
-    if (private && !is_user(owner)) || (!private && !trusted(owner)) {
+    if private && !is_user(owner) {
+        // Private objects must explicitly set TokenUser as owner. An
+        // elevated process may have a different default TokenOwner; it is
+        // intentionally not trusted here.
         return Err(refused(
-            "Windows object is not owned by a trusted principal",
+            "Windows private object owner differs from token user",
         ));
+    }
+    if !private && !trusted(owner) {
+        return Err(refused(match policy {
+            AclPolicy::Ancestor => "Windows path ancestor is not owned by a trusted principal",
+            AclPolicy::SourceFile => "Windows source file is not owned by a trusted principal",
+            _ => "Windows object is not owned by a trusted principal",
+        }));
     }
     if policy == AclPolicy::PrivateDisk {
         let mut control = 0;
@@ -719,6 +772,96 @@ pub(crate) fn replace_same_directory(source: &Path, dest: &Path) -> io::Result<(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    const TRUSTED_INSTALLER: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    const OTHER_SERVICE: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478465";
+
+    fn verify_fixture(sddl: &str, policy: AclPolicy) -> io::Result<()> {
+        use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
+
+        let attrs = PrivateSecurityAttributes::from_sddl(sddl)?;
+        let descriptor = attrs.attrs.lpSecurityDescriptor;
+        let mut owner = null_mut();
+        let mut owner_defaulted = 0;
+        let mut acl = null_mut();
+        let mut dacl_present = 0;
+        let mut dacl_defaulted = 0;
+        // SAFETY: the fixture's descriptor remains live and each pointer is
+        // a writable output for these synchronous Win32 APIs.
+        if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) } == 0
+            || unsafe {
+                GetSecurityDescriptorDacl(
+                    descriptor,
+                    &mut dacl_present,
+                    &mut acl,
+                    &mut dacl_defaulted,
+                )
+            } == 0
+            || dacl_present == 0
+        {
+            return Err(refused("invalid test security descriptor"));
+        }
+        check_descriptor(current_user()?, owner, acl, descriptor, policy)
+    }
+
+    #[test]
+    fn trusted_installer_is_allowed_only_for_privileged_path_ancestry_and_source() {
+        let user = current_user_sid_string().unwrap();
+        // Parsed by Win32 from Microsoft's exact SID. This positive fixture
+        // fails under the old three-principal ancestor allowlist.
+        let protected_system_path = format!(
+            "O:{TRUSTED_INSTALLER}D:P(A;;FA;;;{TRUSTED_INSTALLER})(A;;FA;;;SY)(A;;FR;;;{user})(A;;FR;;;WD)"
+        );
+        for policy in [AclPolicy::Ancestor, AclPolicy::SourceFile] {
+            verify_fixture(&protected_system_path, policy).unwrap();
+        }
+        // A private owner must still be the current token user, not any
+        // privileged OS owner. Even an otherwise owner-only DACL is not enough.
+        let private_wrong_owner = format!("O:{TRUSTED_INSTALLER}D:P(A;;FA;;;{user})(A;;FA;;;SY)");
+        for policy in [AclPolicy::PrivateDisk, AclPolicy::PrivatePipe] {
+            assert!(verify_fixture(&private_wrong_owner, policy).is_err());
+        }
+        // A token whose default owner is Administrators still needs the
+        // explicitly requested TokenUser owner for private files/pipes.
+        let administrators_owned = format!("O:BAD:P(A;;FA;;;{user})(A;;FA;;;SY)");
+        assert!(verify_fixture(&administrators_owned, AclPolicy::Ancestor).is_ok());
+        assert!(verify_fixture(&administrators_owned, AclPolicy::PrivateDisk).is_err());
+        assert!(verify_fixture(&administrators_owned, AclPolicy::PrivatePipe).is_err());
+        // No extra principal may appear in the private DACL, even an exact
+        // TrustedInstaller SID, whereas this ACE is safe for path ancestors.
+        let extra_rule =
+            format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;{TRUSTED_INSTALLER})");
+        assert!(verify_fixture(&extra_rule, AclPolicy::Ancestor).is_ok());
+        assert!(verify_fixture(&extra_rule, AclPolicy::PrivateDisk).is_err());
+        assert!(verify_fixture(&extra_rule, AclPolicy::PrivatePipe).is_err());
+        let exact_private = format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)");
+        assert!(verify_fixture(&exact_private, AclPolicy::PrivateDisk).is_ok());
+        assert!(verify_fixture(&exact_private, AclPolicy::PrivatePipe).is_ok());
+    }
+
+    #[test]
+    fn other_service_owners_and_mutating_aces_are_not_trusted() {
+        let user = current_user_sid_string().unwrap();
+        let other_owner = format!("O:{OTHER_SERVICE}D:P(A;;FA;;;{user})(A;;FA;;;SY)");
+        let other_full_ace =
+            format!("O:{user}D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;{OTHER_SERVICE})");
+        for policy in [
+            AclPolicy::Ancestor,
+            AclPolicy::SourceFile,
+            AclPolicy::PrivateDisk,
+            AclPolicy::PrivatePipe,
+        ] {
+            assert!(verify_fixture(&other_owner, policy).is_err());
+            assert!(verify_fixture(&other_full_ace, policy).is_err());
+        }
+        // TrustedInstaller ownership must not mask an unrelated writable ACE.
+        let unsafe_system_path = format!(
+            "O:{TRUSTED_INSTALLER}D:P(A;;FA;;;{TRUSTED_INSTALLER})(A;;FA;;;SY)(A;;FA;;;WD)"
+        );
+        assert!(verify_fixture(&unsafe_system_path, AclPolicy::Ancestor).is_err());
+        assert!(verify_fixture(&unsafe_system_path, AclPolicy::SourceFile).is_err());
+    }
 
     #[test]
     fn rejects_ambiguous_windows_paths() {

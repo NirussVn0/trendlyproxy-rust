@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import dataclass
 import fcntl
@@ -45,6 +45,14 @@ class Failed(Exception):
 
 class Blocked(Exception):
     """A prerequisite prevented the requested acceptance run."""
+
+
+class RecoveryTimeout(Failed):
+    """Only an incomplete expected replacement (not an identity mismatch)."""
+
+    def __init__(self, waiting_host_link):
+        super().__init__("replacement engine did not become ready and exclusively owned before timeout")
+        self.waiting_host_link = waiting_host_link
 
 
 ENGINE_VERSIONS = (b"wgproxyrs 0.3.0", b"wgproxyrs 0.3.0+trendproxy.metrics.1")
@@ -249,6 +257,8 @@ class Row:
     process: str
     desired: bool
     tunnel: str = "unknown"
+    host_link: str = "unknown"
+    recovery: str | None = None
 
 
 def parse_rows(value):
@@ -268,7 +278,8 @@ def parse_rows(value):
         ids.add(key)
         ports.update(assigned)
         rows.append(Row(key, *assigned, row.get("process"), row["desired_running"],
-                        row.get("tunnel", "unknown")))
+                        row.get("tunnel", "unknown"), row.get("host_link", "unknown"),
+                        row.get("recovery")))
     return sorted(rows, key=lambda row: row.id)
 
 
@@ -294,6 +305,17 @@ def matches_child(ppid, parent_pid, binary, argv, engine, state, row, fixture):
     return binary == engine and argv == expected
 
 
+def known_engine_options(binary, argv, engine, fixture):
+    """None is not this engine; empty options means malformed engine argv."""
+    if fixture:
+        if binary == Path("/usr/bin/python3").resolve() and argv[1:2] == [str(engine)]:
+            return argv[2:]
+        return None
+    if binary != engine:
+        return None
+    return argv[1:] if argv[:1] == [str(engine)] else []
+
+
 def child_argv(pid):
     path = Path("/proc") / str(pid)
     try:
@@ -307,7 +329,7 @@ def child_argv(pid):
         return None
 
 
-def direct_children(parent_pid, expected):
+def direct_children(parent_pid):
     pids = set()
     try:
         for task in (Path("/proc") / str(parent_pid) / "task").iterdir():
@@ -322,22 +344,24 @@ def direct_children(parent_pid, expected):
         # Some kernels omit or virtualize task/*/children. Fall back to
         # numeric kernel PPID only; never inspect an unrelated cmdline.
         pids.clear()
-    if len(pids) < expected:
-        try:
-            examined = 0
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isascii() or not entry.name.isdecimal():
-                    continue
-                examined += 1
-                check(examined <= 8192, "process inventory exceeded bound")
-                pid = int(entry.name)
-                if pid == parent_pid:
-                    continue
-                fields = proc_fields(pid)
-                if fields is not None and fields[0] == parent_pid:
-                    pids.add(pid)
-        except OSError:
-            raise Failed("cannot verify private daemon child membership") from None
+    # task/*/children is not an atomic inventory and can omit live siblings
+    # when a child exits. Even a list of the expected LENGTH may omit an
+    # additional matching child. Always union with the bounded PPID scan.
+    try:
+        examined = 0
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isascii() or not entry.name.isdecimal():
+                continue
+            examined += 1
+            check(examined <= 8192, "process inventory exceeded bound")
+            pid = int(entry.name)
+            if pid == parent_pid:
+                continue
+            fields = proc_fields(pid)
+            if fields is not None and fields[0] == parent_pid:
+                pids.add(pid)
+    except OSError:
+        raise Failed("cannot verify private daemon child membership") from None
     return pids
 
 
@@ -345,6 +369,20 @@ def exited(fd, milliseconds=0):
     poll = select.poll()
     poll.register(fd, select.POLLIN)
     return bool(poll.poll(milliseconds))
+
+
+def verify_unreadable_child_exited(pid):
+    # /proc exe/cmdline can disappear slightly before pidfd exit readiness.
+    # Accept only verified disappearance, not a still-live unknown child
+    # that could hide an extra engine. The bounded poll observes exit itself.
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        check(exited(fd, 100), "cannot identify live owned child")
+    finally:
+        os.close(fd)
 
 
 def detach_guard():
@@ -432,23 +470,42 @@ class Fleet:
         return clean
 
     @contextmanager
-    def engines(self, rows):
+    def engines(self, rows, *, pending=None):
         check(self.process is not None and self.process.poll() is None, "test daemon not running")
         parent = self.process.pid
+        expected = {row.id for row in rows}
+        check(len(expected) == len(rows) and (pending is None or pending in expected),
+              "invalid child inventory selection")
         handles = {}
         try:
-            for pid in direct_children(parent, len(rows)):
+            for pid in direct_children(parent):
                 fields = proc_fields(pid)
+                if fields is None:
+                    verify_unreadable_child_exited(pid)
+                    continue
+                if fields[0] != parent:
+                    continue
                 argv = child_argv(pid)
-                if fields is None or argv is None:
+                if argv is None:
+                    verify_unreadable_child_exited(pid)
                     continue
                 matched = next(
                     (row for row in rows if matches_child(fields[0], parent, *argv, self.engine,
                                                            self.state, row, self.fixture)), None,
                 )
                 if matched is None:
+                    options = known_engine_options(*argv, self.engine, self.fixture)
+                    # Only the engine's bounded non-forwarding subprocesses
+                    # may be omitted. Extra engines, including an engine using
+                    # a selected config but different ports, are hard defects.
+                    check(options is None or options == ["--version"]
+                          or (len(options) == 3 and options[0] == "--config" and options[2] == "--check"),
+                          "unexpected owned engine invocation")
                     continue
-                fd = os.pidfd_open(pid)
+                try:
+                    fd = os.pidfd_open(pid)
+                except ProcessLookupError:
+                    raise Failed("engine identity changed while acquiring pidfd") from None
                 # Reverify after opening the stable process handle.
                 after = proc_fields(pid)
                 verify_argv = child_argv(pid)
@@ -459,7 +516,13 @@ class Fleet:
                     os.close(fd)
                     raise Failed("more than one owned process for an instance")
                 handles[matched.id] = (pid, fd)
-            check(len(handles) == len(rows), "could not prove one owned engine per selected instance")
+            missing = expected - handles.keys()
+            # Pending is used solely while waiting for the one deliberately
+            # killed instance to be replaced. Every other instance must be
+            # present and unique even while that replacement is absent.
+            check(not missing or missing == {pending}, "could not prove one owned engine per selected instance")
+            check(not any(exited(fd) for _, fd in handles.values()),
+                  "engine exited during ownership inventory")
             yield handles
         finally:
             for _, fd in handles.values():
@@ -584,30 +647,78 @@ def verify_engine_crash_traffic_recovery(checks, curl, url, row, host_ip):
     checks["engine_crash_recovered_host_ip_contrast"] = contrast
 
 
-def crash_isolation(fleet, rows, curl, url):
+def crash_isolation(fleet, rows, curl, url, children=None):
+    if children is None:
+        with fleet.engines(rows) as owned:
+            return crash_isolation(fleet, rows, curl, url, owned)
     target = rows[0]
-    with fleet.engines(rows) as children:
-        pid, fd = children[target.id]
-        signal.pidfd_send_signal(fd, signal.SIGKILL)
-        check(exited(fd, 3000), "the verified engine did not exit after SIGKILL")
-        check(not tcp_open(target.socks) and not tcp_open(target.http),
-              "a crashed instance still accepted loopback connections")
-        if url:
-            # Test both negative paths before normal recovery backoff expires,
-            # at the same time as two independently identified survivors.
-            with ThreadPoolExecutor(max_workers=6) as workers:
-                jobs = [
-                    workers.submit(probe_one, curl, url, scheme, row, row.id == target.id)
-                    for scheme in ("socks5h", "connect") for row in rows[:3]
-                ]
-                for job in jobs:
-                    job.result()
-        else:
-            check(all(tcp_open(row.socks) and tcp_open(row.http) for row in rows[1:3]),
-                  "fixture peer listeners did not survive independent child exit")
-        check(all(not exited(fd) for key, (_, fd) in children.items() if key != target.id),
-              "another engine exited when one isolated process was killed")
-        return target, pid
+    pid, fd = children[target.id]
+    signal.pidfd_send_signal(fd, signal.SIGKILL)
+    check(exited(fd, 3000), "the verified engine did not exit after SIGKILL")
+    check(not tcp_open(target.socks) and not tcp_open(target.http),
+          "a crashed instance still accepted loopback connections")
+    if url:
+        # Test both negative paths before normal recovery backoff expires,
+        # at the same time as two independently identified survivors.
+        with ThreadPoolExecutor(max_workers=6) as workers:
+            jobs = [
+                workers.submit(probe_one, curl, url, scheme, row, row.id == target.id)
+                for scheme in ("socks5h", "connect") for row in rows[:3]
+            ]
+            for job in jobs:
+                job.result()
+    else:
+        check(all(tcp_open(row.socks) and tcp_open(row.http) for row in rows[1:3]),
+              "fixture peer listeners did not survive independent child exit")
+    check(all(not exited(fd) for key, (_, fd) in children.items() if key != target.id),
+          "another engine exited when one isolated process was killed")
+    return target, pid
+
+
+@contextmanager
+def wait_recovered(fleet, rows, target, before, *, tunnel=False, seconds=45):
+    """Combine the daemon view with kernel identity before returning ready.
+
+    List is intentionally a cached dashboard view; immediately after SIGKILL
+    its old "running" value is not recovery evidence. Only the killed instance
+    may be absent; any survivor exit/identity change or duplicate is a failure,
+    never something to retry until the count happens to match.
+    """
+    expected = {r.id: (r.socks, r.http, r.info) for r in rows}
+    check(len(expected) == len(rows) and expected.keys() == before.keys()
+          and target.id in before and exited(before[target.id][1]),
+          "invalid pre-crash engine identity evidence")
+    survivors = expected.keys() - {target.id}
+    deadline = time.monotonic() + seconds
+    waiting_host_link = False
+    while time.monotonic() < deadline:
+        check(all(not exited(before[key][1]) for key in survivors),
+              "a surviving engine exited during replacement")
+        current = fleet.rows()
+        check({r.id: (r.socks, r.http, r.info) for r in current} == expected
+              and all(r.desired for r in current),
+              "instance identities or desired state changed during replacement")
+        with fleet.engines(current, pending=target.id) as owned:
+            check(all(owned[key][0] == before[key][0] and not exited(before[key][1])
+                      for key in survivors),
+                  "a surviving engine changed identity during replacement")
+            row = next(r for r in current if r.id == target.id)
+            waiting_host_link = (target.id not in owned and row.process == "stopped"
+                                 and row.host_link == "down" and row.recovery == "waiting_host_link")
+            if target.id in owned:
+                check(owned[target.id][0] != before[target.id][0],
+                      "crashed process did not get a new identity")
+                ready = all(r.process == "running" and (not tunnel or r.tunnel == "up")
+                            for r in current)
+                if ready:
+                    ready = all(tcp_open(port) for port in expected[target.id])
+                if ready:
+                    check(all(not exited(fd) for _, fd in owned.values()),
+                          "an engine exited during replacement verification")
+                    yield current, owned
+                    return
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+    raise RecoveryTimeout(waiting_host_link)
 
 
 def wait_rows(fleet, running, parked=frozenset(), tunnel=False, seconds=85):
@@ -778,30 +889,37 @@ def run_checks(args, report, fleet, profiles, curl, host_ip):
     verify_tui(fleet)
     checks["tui_native_connect_detach_and_restore"] = "pass"
 
-    target, killed_pid = crash_isolation(fleet, rows, curl, fleet.url)
-    checks["isolated_engine_exit_survivors"] = "pass (2 live proxy paths)" if fleet.url else "pass (2 fixture listeners)"
-    checks["closed_proxy_refusal"] = "pass (SOCKS5h/CONNECT after engine exit)" if fleet.url else "pass (fixture ports)"
+    # Keep the original pidfds open through recovery, so a new survivor with
+    # the same arguments cannot stand in for a process that died as collateral.
+    with fleet.engines(rows) as original, ExitStack() as recovery:
+        target, _ = crash_isolation(fleet, rows, curl, fleet.url, original)
+        checks["isolated_engine_exit_survivors"] = "pass (2 live proxy paths)" if fleet.url else "pass (2 fixture listeners)"
+        checks["closed_proxy_refusal"] = "pass (SOCKS5h/CONNECT after engine exit)" if fleet.url else "pass (fixture ports)"
 
-    automatic = True
-    try:
-        recovered = wait_rows(fleet, active, tunnel=not args.fixture, seconds=45)
-    except Failed:
-        if not args.fixture:
-            raise
-        # A machine with verified down host links intentionally postpones
-        # automatic recovery; accept an explicitly restarted fixture only.
-        fleet.call("restart", target.id, timeout=35)
-        recovered = wait_rows(fleet, active, seconds=20)
-        automatic = False
-    with fleet.engines(recovered) as children:
-        check(children[target.id][0] != killed_pid, "crashed process did not get a new identity")
+        automatic = True
+        try:
+            recovered, children = recovery.enter_context(
+                wait_recovered(fleet, rows, target, original, tunnel=not args.fixture))
+        except RecoveryTimeout as error:
+            # An identity/duplicate/inventory failure is never eligible for
+            # manual fallback. Only a verified down host link reflected in
+            # the daemon's waiting state can postpone expected fixture recovery.
+            if not args.fixture or not error.waiting_host_link:
+                raise
+            fleet.call("restart", target.id, timeout=35)
+            recovered, children = recovery.enter_context(
+                wait_recovered(fleet, rows, target, original, seconds=20))
+            automatic = False
         checks["automatic_process_recovery"] = (
-            "pass (new engine identity)" if automatic else "not proven (fixture used manual restart)"
+            "pass (new engine identity, original survivors unchanged)" if automatic
+            else "not proven (fixture used manual restart with verified down host link)"
         )
         if fleet.url:
             recovered_row = next(row for row in recovered if row.id == target.id)
             verify_engine_crash_traffic_recovery(checks, curl, fleet.url, recovered_row, host_ip)
-            check(not exited(children[target.id][1]), "replacement engine exited during recovery probes")
+        check(all(not exited(fd) for _, fd in children.values())
+              and all(not exited(fd) for key, (_, fd) in original.items() if key != target.id),
+              "an engine exited during recovery verification")
 
     parked = {target.id}
     active -= parked
