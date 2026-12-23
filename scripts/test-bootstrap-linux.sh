@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
 C
     manager=$temp/'trendproxy fixture'
     engine=$temp/'wgproxyrs fixture'
-    cc -D'VERSION="trendproxy 0.1.0"' "$temp/version.c" -o "$manager"
+    cc -D'VERSION="trendproxy 0.2.0"' "$temp/version.c" -o "$manager"
     cc -D'VERSION="wgproxyrs 0.3.0"' "$temp/version.c" -o "$engine"
 fi
 
@@ -153,6 +153,74 @@ reject() {
     if "$@" >"$temp/out" 2>"$temp/err"; then fail 'expected action to be refused'; fi
 }
 
+# Exact upgrade boundary: emulate a previously verified v0.1 installer
+# layout in a second isolated HOME from both actual ELF fixture versions.
+if [ "$#" -eq 0 ]; then
+    (
+        export HOME=$temp/legacy-home
+        export XDG_CONFIG_HOME=$HOME/.config
+        export TRENDPROXY_TEST_EXEC_LOG=$temp/legacy-artifacts-executed
+        legacy=$temp/legacy-manager
+        cc -D'VERSION="trendproxy 0.1.0"' "$temp/version.c" -o "$legacy"
+        [ "$("$legacy" --version)" = 'trendproxy 0.1.0' ]
+        [ "$("$engine" --version)" = 'wgproxyrs 0.3.0' ]
+        legacy_sha=$(sha "$legacy")
+        lib=$HOME/.local/lib/trendproxy
+        bin=$HOME/.local/bin
+        state=$HOME/.local/state/trendproxy
+        old="releases/0.1.0-$legacy_sha-$esha"
+        mkdir -p "$lib/$old" "$bin" "$state/configs"
+        install -m 0700 "$legacy" "$lib/$old/trendproxy"
+        install -m 0700 "$engine" "$lib/$old/wgproxyrs"
+        ln -s "$old" "$lib/current"
+        ln -s ../lib/trendproxy/current/trendproxy "$bin/trendproxy"
+        printf 'v1 fixture state
+' > "$state/registry.toml"
+        printf 'v2 fixture state
+' > "$state/groups-v2.json"
+        printf 'synthetic credential
+' > "$state/configs/keep.conf"
+
+        # A trusted old local artifact is NOT an admissible new installation.
+        reject "$installer" --offline "$legacy" "$engine" --manager-sha256 "$legacy_sha" --engine-sha256 "$esha"
+        grep -F 'manager version mismatch' "$temp/err" >/dev/null
+        [ "$(readlink "$lib/current")" = "$old" ] && [ ! -L "$lib/previous" ]
+        "$installer" --offline "$manager" "$engine" --manager-sha256 "$msha" --engine-sha256 "$esha"
+        new="releases/0.2.0-$msha-$esha"
+        [ "$(readlink "$lib/current")" = "$new" ] && [ "$(readlink "$lib/previous")" = "$old" ] || fail 'legacy verified pair was not retained'
+
+        # Both unknown versions and mislabeled but checksum-correct pairs
+        # must refuse rollback without changing the active pointers.
+        for fake in "releases/0.9.0-$legacy_sha-$esha" "releases/0.1.0-$msha-$esha"; do
+            mkdir "$lib/$fake"
+            case "$fake" in
+                releases/0.9.0-*) install -m 0700 "$legacy" "$lib/$fake/trendproxy";;
+                *) install -m 0700 "$manager" "$lib/$fake/trendproxy";;
+            esac
+            install -m 0700 "$engine" "$lib/$fake/wgproxyrs"
+            rm -- "$lib/previous"
+            ln -s "$fake" "$lib/previous"
+            reject "$installer" --rollback
+            [ "$(readlink "$lib/current")" = "$new" ] && [ "$(readlink "$lib/previous")" = "$fake" ] || fail 'failed rollback changed install pointers'
+        done
+        rm -- "$lib/previous"
+        ln -s "$old" "$lib/previous"
+        "$installer" --rollback
+        [ "$(readlink "$lib/current")" = "$old" ] && [ "$(readlink "$lib/previous")" = "$new" ] || fail 'rollback to v0.1 failed'
+        [ "$("$bin/trendproxy" --version)" = 'trendproxy 0.1.0' ]
+        "$installer" --rollback
+        [ "$(readlink "$lib/current")" = "$new" ] && [ "$(readlink "$lib/previous")" = "$old" ] || fail 'roll-forward to v0.2 failed'
+        [ "$("$bin/trendproxy" --version)" = 'trendproxy 0.2.0' ]
+        grep -Fx 'v1 fixture state' "$state/registry.toml" >/dev/null
+        grep -Fx 'v2 fixture state' "$state/groups-v2.json" >/dev/null
+        grep -Fx 'synthetic credential' "$state/configs/keep.conf" >/dev/null
+        [ "$(sha "$lib/$old/trendproxy")" = "$legacy_sha" ] || fail 'old artifact mutated'
+        [ "$(sha "$lib/$new/trendproxy")" = "$msha" ] || fail 'new artifact mutated'
+        "$installer" --uninstall
+        [ -d "$lib/$old" ] && [ -d "$lib/$new" ] && [ -f "$state/configs/keep.conf" ] || fail 'uninstall removed old/new release or state'
+    )
+fi
+
 "$installer" --help | grep -F -- '--offline' >/dev/null
 mkdir -- "$temp/unsupported"
 cat > "$temp/unsupported/uname" <<'SH'
@@ -217,7 +285,7 @@ printf 'state-only canary\n' > "$prefix/state/trendproxy/canary"
 printf 'shell-profile canary\n' > "$HOME/.profile"
 "$installer" --service --offline "$manager" "$engine" --manager-sha256 "$(printf '%s' "$msha" | tr 'a-f' 'A-F')" --engine-sha256 "$esha"
 old=$(readlink "$release/current")
-[ "$("$prefix/bin/trendproxy" --version)" = 'trendproxy 0.1.0' ]
+[ "$("$prefix/bin/trendproxy" --version)" = 'trendproxy 0.2.0' ]
 [ "$("$release/current/wgproxyrs" --version)" = 'wgproxyrs 0.3.0' ]
 [ -f "$unit" ] || fail 'explicit inert service unit was not installed'
 [ ! -e "$BOOTSTRAP_TEST_SERVICE/mutations" ] || fail 'install changed service state'
@@ -268,7 +336,7 @@ reject "$installer" --uninstall --remove-service
 mv -- "$temp/managed-link" "$prefix/bin/trendproxy"
 installed_pair_unchanged
 mv -- "$release/current" "$temp/managed-current"
-ln -s "releases/0.1.0-$msha" "$release/current"
+ln -s "releases/0.2.0-$msha" "$release/current"
 reject "$installer" --uninstall --remove-service
 rm -- "$release/current"
 mv -- "$temp/managed-current" "$release/current"

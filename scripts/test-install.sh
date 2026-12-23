@@ -18,7 +18,7 @@ prefix=$HOME/.local
 root=$prefix/lib/trendproxy
 "$here/install.sh" --service "$manager" "$engine"
 old=$(readlink "$root/current")
-[ "$( "$prefix/bin/trendproxy" --version)" = 'trendproxy 0.1.0' ]
+[ "$( "$prefix/bin/trendproxy" --version)" = 'trendproxy 0.2.0' ]
 [ "$( "$root/current/wgproxyrs" --version)" = "$("$engine" --version)" ]
 [ -f "$XDG_CONFIG_HOME/systemd/user/trendproxy.service" ]
 # A version-mismatched but otherwise valid ELF cannot replace the installed pair.

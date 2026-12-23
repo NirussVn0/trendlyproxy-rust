@@ -1,10 +1,22 @@
 # TrendProxy
 
-**Local WireGuard proxy fleet management, in native Rust.**
+**Local WireGuard and custom proxy fleet management, in native Rust.**
 
 TrendProxy keeps independent userspace WireGuard proxy processes behind a private Linux Unix socket or Windows named pipe. Manage a fleet from a responsive terminal dashboard or scriptable CLI, without changing host routes or requiring root.
 
-> **v0.1.0 development candidate.** Linux local tests include three connected encrypted lab peers. Windows x64 is implemented and cross-checked, not native-certified. Ubuntu/CachyOS services, provider traffic and 72-hour soak are not yet accepted. See [benchmark and limits](docs/BENCHMARK.md).
+> **v0.2.0 development candidate.** Linux local tests include three connected encrypted lab peers. The v0.1 base passed native Ubuntu and Windows stock/metrics CI; v0.2 Windows is cross-checked and awaits its own native run. Ubuntu/CachyOS services, provider traffic and 72-hour soak are not yet accepted. See [benchmark and limits](docs/BENCHMARK.md).
+
+## v0.2 highlights
+
+- Standard WireGuard imports labeled Surfshark, Mullvad, Proton VPN or custom;
+  an explicit HTTPS probe verifies custom HTTP CONNECT/SOCKS5 before saving.
+- Stable group endpoints, manual/interval/daily/healthy failover, no direct
+  fallback, bounded retry and durable Stop.
+- Guided first-run Setup (**W**), five organized Settings tabs (**6**),
+  keyboard and mouse.
+
+See [group routes, provider configs, safety and rollback](docs/GROUPS.md).
+No provider-specific API integration is claimed.
 
 ## Dashboard
 
@@ -13,6 +25,8 @@ TrendProxy keeps independent userspace WireGuard proxy processes behind a privat
 ![TrendProxy instance detail, synthetic demo data in a real wide terminal capture](docs/assets/detail-160x45.png)
 
 [Compact 80×24](docs/assets/dashboard-80x24.png) · [Wide 160×45](docs/assets/dashboard-160x45.png)
+
+[First-run Setup, 80×24](docs/assets/setup-80x24.png) · [Provider Settings, 120×32](docs/assets/providers-120x32.png) · [Group Settings, 160×45](docs/assets/settings-160x45.png)
 
 Screenshots are from the actual CLI's `tui --demo` mode. Demo data is clearly labeled, never contacts a daemon or starts a tunnel, and unknown metrics remain unknown.
 
@@ -76,7 +90,8 @@ Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits th
 
 | Action | Keyboard |
 | --- | --- |
-| Fleet / details / logs / health / help | 1–5, Enter |
+| Fleet / details / logs / health / help / Settings | 1–6, Enter |
+| First-run setup (reopen anytime) | W |
 | Move / select / select visible | ↑ ↓ or j/k, Space, A |
 | Preview/import, edit, delete | N, E, D (confirm) |
 | Start, stop, restart, test | S, X, R, T |
@@ -102,4 +117,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Native IPC and actual-engine fixtures are explicit opt-in checks. See [architecture](docs/ARCHITECTURE.md), [benchmark protocol and limits](docs/BENCHMARK.md), [operations](docs/OPERATIONS.md) and [AGENTS.md](AGENTS.md).
+Native IPC and actual-engine fixtures are explicit opt-in checks. v0.2 adds bounded TCP relay/policy/sidecar and authenticated-probe fixtures; no real provider or target soak is implied. See [architecture](docs/ARCHITECTURE.md), [benchmark protocol and limits](docs/BENCHMARK.md), [operations](docs/OPERATIONS.md) and [AGENTS.md](AGENTS.md).

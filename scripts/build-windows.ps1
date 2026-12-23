@@ -19,6 +19,7 @@ if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell.' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $OutputDir) { $OutputDir = Join-Path $repo 'dist\windows-x64' }
 $OutputDir = [IO.Path]::GetFullPath($OutputDir)
+$managerVersion = '0.2.0'
 $expectedCrate = 'dce8c3e45b22d565947d8ab0e45f1f83f6febaa721663fd245dc00fa1754b6d0'
 $expectedPatch = 'c47f64d67ea2a246d9dbbed07ea219aa79387fd6593d51f000f249701a2a70d1'
 $expectedEngine = if ($Metrics) { 'wgproxyrs 0.3.0+trendproxy.metrics.1' } else { 'wgproxyrs 0.3.0' }
@@ -75,11 +76,12 @@ try {
     Invoke-Cargo $repo (@('build','--locked','--release','--target','x86_64-pc-windows-msvc','--bin','trendproxy') + $offlineArgs)
     $managerExe = Join-Path $managerTarget 'x86_64-pc-windows-msvc\release\trendproxy.exe'
     $engineExe = Join-Path $engineTarget 'x86_64-pc-windows-msvc\release\wgproxyrs.exe'
-    if ((Invoke-BuildApplication $managerExe @('--version') 'Manager version query failed.' | Out-String).Trim() -ne 'trendproxy 0.1.0') { throw 'Unexpected manager version.' }
-    if ((Invoke-BuildApplication $engineExe @('--version') 'Engine version query failed.' | Out-String).Trim() -ne $expectedEngine) { throw 'Unexpected engine version.' }
+    $actualManager = (Invoke-BuildApplication $managerExe @('--version') 'Manager version query failed.' | Out-String).Trim()
+    if ($actualManager -cne "trendproxy $managerVersion") { throw 'Unexpected manager version.' }
+    if ((Invoke-BuildApplication $engineExe @('--version') 'Engine version query failed.' | Out-String).Trim() -cne $expectedEngine) { throw 'Unexpected engine version.' }
     $managerHash = (Get-FileHash -LiteralPath $managerExe -Algorithm SHA256).Hash.ToLowerInvariant()
     $engineHash = (Get-FileHash -LiteralPath $engineExe -Algorithm SHA256).Hash.ToLowerInvariant()
-    $release = Join-Path $OutputDir ('0.1.0-' + $managerHash + '-' + $engineHash)
+    $release = Join-Path $OutputDir ($managerVersion + '-' + $managerHash + '-' + $engineHash)
     if (Test-Path -LiteralPath $release) { throw "Artifact directory already exists: $release" }
     [void](New-Item -ItemType Directory -Path $release)
     Copy-Item -LiteralPath $managerExe -Destination (Join-Path $release 'trendproxy.exe')
@@ -91,7 +93,7 @@ try {
         source_commit=$gitSha;rust=$rustVersion;target='x86_64-pc-windows-msvc';
         engine=$expectedEngine;engine_source_sha256=$expectedCrate;
         metrics_patch_sha256= $(if ($Metrics) {$expectedPatch} else {$null});
-        manager_sha256=$managerHash;engine_sha256=$engineHash;
+        manager=$actualManager;manager_sha256=$managerHash;engine_sha256=$engineHash;
         native_tunnel_verified=$false
     } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $release 'provenance.json')
     Write-Output "Native build artifacts: $release"

@@ -100,3 +100,21 @@ run(160,45, [(b"\x1b[<0;3;14M",b"1 checked"),(b"d",b"Remove"),((24,8),b"Q detach
             (b"\r",None),((80,24),b"au-coral"),(b"q",None)], "pty_160_resize",
             {"NO_COLOR":"1"})
 run(120,32, [(signal.SIGINT,None)], "pty_signal")
+
+def click(x, y):
+    # SGR mouse coordinates are one-based.
+    return f"\x1b[<0;{x};{y}M".encode()
+
+run(80, 24, [(b"w", b"FIRST-RUN SETUP"), (b"\x1b", b"!FIRST-RUN SETUP"),
+             (b"6", b"SETTINGS"), (b"\t", b"WireGuard profiles"),
+             (b"\t", b"Fail-closed: no verified member"), (b"\t", b"Manual Stop is durable"),
+             (b"\t", b"Diagnostics:"), (b"q", None)], "pty_80_setup_skip_settings")
+run(120, 32, [(b"w", b"FIRST-RUN SETUP"), (b"\x1b[B", b"> Mullvad"),
+              (b"\r", b"Preview profiles"), (b"\r", b"IMPORT DIRECTORY"),
+              (b"/nonexistent-onboarding-demo", None), (b"\r", b"IMPORT PREVIEW"),
+              (b"\r", b"Start one instance"), (b"\r", b"Test proxy"),
+              (b"\r", b"Demo only: no actual probe"), (b"\x1b", b"!FIRST-RUN SETUP"),
+              (b"\x03", None)], "pty_120_setup_demo_cannot_pass_probe")
+run(160, 45, [(click(60, 7), b"SETTINGS"), (b"w", b"FIRST-RUN SETUP"),
+              (click(5, 11), b"> Mullvad"),
+              ((80, 24), b"> Mullvad"), (b"q", None)], "pty_160_settings_mouse_resize")

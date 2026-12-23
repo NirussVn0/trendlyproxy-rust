@@ -6,7 +6,7 @@ export LC_ALL=C
 
 rust_version=1.98.1
 target=x86_64-unknown-linux-gnu
-manager_version=0.1.0
+manager_version=0.2.0
 engine_version=0.3.0
 engine_crate=wgproxyrs-$engine_version.crate
 engine_url=https://static.crates.io/crates/wgproxyrs/$engine_crate
@@ -167,7 +167,7 @@ check_toolchain() {
 missing_base=$(missing_tools $base_tools)
 if [ "$mode" = doctor ]; then
     printf 'Platform: Linux x86_64 (%s)\n' "$(distro)"
-    printf 'Release pair: TrendProxy %s, wgproxyrs %s\n' "$manager_version" "$engine_version"
+    printf 'Target release pair: TrendProxy %s, wgproxyrs %s\n' "$manager_version" "$engine_version"
     printf 'Install prefix: %s\nSource build cache: %s\n' "$prefix" "$cache"
     case ":${PATH:-}:" in
         *":$prefix/bin:"*) echo 'PATH: installation bin directory is present';;

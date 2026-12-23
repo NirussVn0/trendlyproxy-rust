@@ -1,5 +1,10 @@
 //! Private, file-backed instance catalog. The daemon owns process and socket
 //! state; the registry only records desired state and reserved port numbers.
+#[path = "group_store.rs"]
+pub(crate) mod group_store;
+#[path = "providers.rs"]
+pub(crate) mod providers;
+
 #[cfg(windows)]
 use crate::platform_fs;
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -373,6 +378,19 @@ impl Registry {
             .iter()
             .map(|entry| entry.view(&self.root))
             .collect())
+    }
+
+    /// Metadata-only lookup for an already running pinned process. Do not read
+    /// or parse its private key on every new group client admission.
+    pub(crate) fn get_metadata(&self, id: &str) -> Result<Instance> {
+        let _lock = self.lock()?;
+        let catalog = self.catalog()?;
+        let entry = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .context("instance not found")?;
+        Ok(entry.view(&self.root))
     }
 
     pub fn get(&self, id: &str) -> Result<Instance> {

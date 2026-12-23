@@ -15,3 +15,11 @@ PLAN.md
 TASK.md
 NHAT_KY.md
 NHẬT_KÝ.md
+
+# Owner-private custom proxy data (do not put these files in Git).
+upstream-*.toml
+credential.toml
+providers-v2.toml
+upstreams-v2/
+groups-v2.json
+setup-v2.done

@@ -21,6 +21,10 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo build --locked
           cargo test --locked
+      - name: Isolated custom proxy HTTPS and group failover
+        run: |
+          cargo test --locked --bin trendproxy -- --list | grep -F 'daemon::group_runtime::tests::custom_https_test_before_save_start_group_failover_stop: test'
+          cargo test --locked daemon::group_runtime::tests::custom_https_test_before_save_start_group_failover_stop -- --ignored --exact
       - name: Native private Unix socket fixture
         run: |
           cargo test --locked --test cli -- --list | grep -F 'native_cli_lifecycle_with_three_loopback_fixture_instances: test'
@@ -145,12 +149,12 @@ jobs:
           $managerHash = (Get-FileHash -LiteralPath $manager -Algorithm SHA256).Hash.ToLowerInvariant()
           $engineHash = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash.ToLowerInvariant()
           $expected = if ($metrics) { 'wgproxyrs 0.3.0+trendproxy.metrics.1' } else { 'wgproxyrs 0.3.0' }
-          if ($managerHash -cne $receipt.manager_sha256 -or $engineHash -cne $receipt.engine_sha256 -or $receipt.engine -cne $expected -or $receipt.target -cne 'x86_64-pc-windows-msvc' -or $receipt.source_commit -cne $env:GITHUB_SHA) { throw 'Verified artifact provenance/hash mismatch.' }
+          if ($managerHash -cne $receipt.manager_sha256 -or $engineHash -cne $receipt.engine_sha256 -or $receipt.manager -cne 'trendproxy 0.2.0' -or $receipt.engine -cne $expected -or $receipt.target -cne 'x86_64-pc-windows-msvc' -or $receipt.source_commit -cne $env:GITHUB_SHA) { throw 'Verified artifact provenance/hash mismatch.' }
           Write-Host "Artifact category=user-local CI fixture; manager_sha256=$managerHash; engine_sha256=$engineHash"
           $doctor = & $manager --engine $engine doctor | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Artifact doctor execution failed.' }
           [ordered]@{ engine_version=$doctor.engine_version; engine_compatible=$doctor.engine_compatible; path_category=$doctor.engine_path_category; error=$doctor.engine_error } | ConvertTo-Json -Depth 5 -Compress | Write-Host
-          if (-not $doctor.engine_compatible -or $doctor.engine_version -cne $expected) { throw 'Artifact doctor rejected verified engine.' }
+          if ($doctor.version -cne '0.2.0' -or -not $doctor.engine_compatible -or $doctor.engine_version -cne $expected) { throw 'Artifact doctor rejected verified engine.' }
           "TRENDPROXY_TEST_ENGINE=$engine" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Native Windows private IPC and no-peer engine cleanup
         shell: pwsh
@@ -158,6 +162,15 @@ jobs:
           if (-not (cargo test --locked --test cli_windows -- --list | Select-String 'native_windows_three_engine_ipc_and_job_cleanup: test')) { throw 'Native Windows gate missing' }
           cargo test --locked --test cli_windows native_windows_three_engine_ipc_and_job_cleanup -- --ignored --exact
           if ($LASTEXITCODE -ne 0) { throw 'Native IPC test failed' }
+      - name: Native Windows v0.2 provider and group persistence
+        shell: pwsh
+        run: |
+          if (-not (cargo test --locked --test cli_windows -- --list | Select-String 'native_windows_provider_group_fail_closed_and_restore: test')) { throw 'Native v0.2 gate missing' }
+          cargo test --locked --test cli_windows native_windows_provider_group_fail_closed_and_restore -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { throw 'Native v0.2 group test failed' }
+      - name: Installer release metadata regression
+        shell: pwsh
+        run: .\scripts\test-install-release-records.ps1
       - name: Native per-user installer test
         shell: pwsh
         run: .\scripts\test-install-windows.ps1

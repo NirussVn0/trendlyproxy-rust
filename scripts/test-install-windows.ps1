@@ -68,11 +68,13 @@ try {
     $metricsEngine = Join-Path $temp 'engine metrics.exe'
     $x86 = Join-Path $temp 'wrong x86.exe'
     $wrongVersion = Join-Path $temp 'wrong version.exe'
-    Build-Fixture $a 'trendproxy 0.1.0' 'artifact A'
-    Build-Fixture $b 'trendproxy 0.1.0' 'artifact B'
+    $legacy = Join-Path $temp 'legacy manager.exe'
+    Build-Fixture $a 'trendproxy 0.2.0' 'artifact A'
+    Build-Fixture $b 'trendproxy 0.2.0' 'artifact B'
+    Build-Fixture $legacy 'trendproxy 0.1.0' 'previous verified artifact'
     Build-Fixture $engine 'wgproxyrs 0.3.0' 'engine fixture'
     Build-Fixture $metricsEngine 'wgproxyrs 0.3.0+trendproxy.metrics.1' 'engine metrics fixture'
-    Build-Fixture $x86 'trendproxy 0.1.0' 'not x64' x86
+    Build-Fixture $x86 'trendproxy 0.2.0' 'not x64' x86
     Build-Fixture $wrongVersion 'wgproxyrs 0.3.0+trendproxy.metrics.2' 'wrong engine pin'
     $engineHash = (Get-FileHash -LiteralPath $engine -Algorithm SHA256).Hash
 
@@ -93,7 +95,7 @@ try {
     $first = Install-Fixture $a
     $loader = Join-Path $root 'trendproxy.ps1'
     Assert-That ($first.status -eq 'installed') 'First install receipt did not confirm.'
-    Assert-That ((& $loader --version) -eq 'trendproxy 0.1.0') 'Installed launcher version.'
+    Assert-That ((& $loader --version) -eq 'trendproxy 0.2.0') 'Installed launcher version.'
     Assert-That ($LASTEXITCODE -eq 0) 'Launcher did not preserve success.'
     Assert-That ((& $loader --echo 'literal with spaces') -eq 'literal with spaces') 'Launcher lost argument boundaries.'
     $doctor = & $installer -Mode Doctor -InstallName $name | ConvertFrom-Json
@@ -109,6 +111,70 @@ try {
         $owner = (Get-Acl -LiteralPath $node).GetOwner([Security.Principal.SecurityIdentifier]).Value
         Assert-That ($owner -eq $expectedOwner) 'Managed installer object owner must equal TokenUser.'
     }
+
+    # Build the old activation schema and exact digest identity that a v0.1
+    # install would have published. Only synthetic PE fixtures are involved.
+    $activation = Join-Path $root 'activation.json'
+    $freshRecord = ([IO.File]::ReadAllText($activation) | ConvertFrom-Json).current
+    $legacyManagerHash = (Get-FileHash -LiteralPath $legacy -Algorithm SHA256).Hash.ToLowerInvariant()
+    $legacyEngineHash = $engineHash.ToLowerInvariant()
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digestBytes = [Text.Encoding]::ASCII.GetBytes("$legacyManagerHash/$legacyEngineHash")
+        $legacyId = [BitConverter]::ToString($hasher.ComputeHash($digestBytes)).Replace('-', '').ToLowerInvariant()
+    } finally { $hasher.Dispose() }
+    $legacyDir = Join-Path (Join-Path $root 'releases') $legacyId
+    [IO.Directory]::CreateDirectory($legacyDir) | Out-Null
+    $legacyManager = Join-Path $legacyDir 'trendproxy.exe'
+    [IO.File]::Copy($legacy, $legacyManager)
+    [IO.File]::Copy($engine, (Join-Path $legacyDir 'wgproxyrs.exe'))
+    # Reproduce v0.1 verified private owner invariant, even if the
+    # runner's default TokenOwner is not TokenUser.
+    $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($node in @($legacyDir, $legacyManager, (Join-Path $legacyDir 'wgproxyrs.exe'))) {
+        $acl = Get-Acl -LiteralPath $node
+        $acl.SetOwner($ownerSid)
+        Set-Acl -LiteralPath $node -AclObject $acl
+        Assert-That ((Get-Acl -LiteralPath $node).GetOwner([Security.Principal.SecurityIdentifier]).Value -eq $ownerSid.Value) 'Legacy fixture owner differs from TokenUser.'
+    }
+    Assert-That ((& $legacyManager --version) -eq 'trendproxy 0.1.0') 'Legacy fixture has wrong version.'
+    $legacyRecord = @{
+        id = $legacyId; managerSha256 = $legacyManagerHash; engineSha256 = $legacyEngineHash
+        managerVersion = 'trendproxy 0.1.0'; engineVersion = 'wgproxyrs 0.3.0'
+    }
+    function Seed-Activation($Current, $Previous) {
+        [IO.File]::WriteAllText($activation, (@{schema = 1; current = $Current; previous = $Previous} | ConvertTo-Json -Depth 4 -Compress))
+    }
+    Seed-Activation $legacyRecord $null
+    $legacyDoctor = & $installer -Mode Doctor -InstallName $name | ConvertFrom-Json
+    Assert-That ($legacyDoctor.managerVersion -ceq 'trendproxy 0.1.0') 'Wrong version in legacy doctor receipt.'
+    Expect-Rejection { Install-Fixture $legacy } 'version mismatch'
+    Assert-That ((Get-ActiveId) -eq $legacyId) 'Fresh v0.1 install rejection changed active metadata.'
+
+    # Unsupported prefix and mislabeled checksummed pair cannot activate.
+    $fakeRecord = $legacyRecord.Clone()
+    $fakeRecord.managerVersion = 'trendproxy 0.1.0-preview'
+    Seed-Activation $freshRecord $fakeRecord
+    Expect-Rejection { & $installer -Mode Rollback -InstallName $name } 'identifier or version'
+    Assert-That ((Get-ActiveId) -eq $first.releaseId) 'Unknown previous version changed active metadata.'
+    $fakeRecord.managerVersion = 'trendproxy 0.2.0'
+    Seed-Activation $freshRecord $fakeRecord
+    Expect-Rejection { & $installer -Mode Rollback -InstallName $name } 'version mismatch'
+    Assert-That ((Get-ActiveId) -eq $first.releaseId) 'Mislabeled previous version changed active metadata.'
+
+    # Upgrade genuinely starts from the previously validated old activation.
+    Seed-Activation $legacyRecord $null
+    $upgrade = Install-Fixture $a
+    Assert-That ($upgrade.releaseId -eq $first.releaseId -and $upgrade.managerVersion -ceq 'trendproxy 0.2.0') 'Upgrade failed.'
+    $upgradedState = [IO.File]::ReadAllText($activation) | ConvertFrom-Json
+    Assert-That ($upgradedState.previous.id -eq $legacyId) 'Upgrade discarded legacy rollback target.'
+    $legacyRollback = & $installer -Mode Rollback -InstallName $name | ConvertFrom-Json
+    Assert-That ($legacyRollback.releaseId -eq $legacyId -and $legacyRollback.managerVersion -ceq 'trendproxy 0.1.0') 'Legacy rollback did not activate the exact receipt.'
+    Assert-That ((& $loader --version) -eq 'trendproxy 0.1.0') 'Launcher did not follow legacy rollback.'
+    $rollForward = & $installer -Mode Rollback -InstallName $name | ConvertFrom-Json
+    Assert-That ($rollForward.releaseId -eq $first.releaseId -and $rollForward.managerVersion -ceq 'trendproxy 0.2.0') 'Roll-forward failed.'
+    Assert-That ((& $loader --version) -eq 'trendproxy 0.2.0') 'Launcher did not follow v0.2 roll-forward.'
+    Assert-That ((Get-FileHash -LiteralPath $legacyManager -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $legacyManagerHash) 'Legacy artifact was modified.'
 
     $again = Install-Fixture $a
     Assert-That ($first.releaseId -eq $again.releaseId) 'Reinstall created a different release.'
@@ -161,6 +227,7 @@ try {
     Assert-That ($uninstall.status -eq 'uninstalled') 'Uninstall receipt did not confirm.'
     Assert-That (-not [IO.File]::Exists($loader)) 'Managed launcher still present.'
     Assert-That ([IO.File]::Exists($second.managerExe)) 'Uninstall did not preserve release cache.'
+    Assert-That ([IO.File]::Exists($legacyManager)) 'Uninstall did not preserve legacy release cache.'
     Assert-That ([IO.File]::ReadAllText($keep) -eq 'keep') 'Uninstall touched unmanaged file.'
     $inactive = & $installer -Mode Doctor -InstallName $name | ConvertFrom-Json
     Assert-That ($inactive.status -eq 'not-installed') 'Doctor reports uninstalled pair as active.'

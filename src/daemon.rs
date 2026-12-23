@@ -1,10 +1,15 @@
 use crate::engine::{Engine, Health, TunnelStatus};
+use crate::group_policy::GroupPolicy;
+use crate::registry::providers::{ProviderLabel, ProviderStore};
+#[path = "group_runtime.rs"]
+mod group_runtime;
 use crate::event_log::{EventLog, EventSink};
 use crate::probe::{Probe, ProbeResult};
 use crate::registry::{AutoRestart, Instance, PreviewTicket, Registry};
 #[cfg(windows)]
 use crate::windows_runtime::{LocalListener, acquire_daemon_lock};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use group_runtime::{GROUP_SESSIONS, GroupHub, RelayGate, SharedGate};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -36,6 +41,9 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+
+#[cfg(all(test, unix))]
+static FIXTURE_PORTS: Mutex<()> = Mutex::const_new(());
 
 const MAX_FRAME: u64 = 1024 * 1024;
 const IPC_TIMEOUT: Duration = Duration::from_secs(180);
@@ -71,6 +79,43 @@ pub enum Request {
     Ping,
     Shutdown,
     List,
+    SetupStatus,
+    SetupDismiss,
+    ProviderList,
+    ProviderLabel {
+        ids: Vec<String>,
+        provider: ProviderLabel,
+    },
+    PreviewProviderImport {
+        path: PathBuf,
+        group: String,
+        provider: ProviderLabel,
+    },
+    ImportProviderConfirmed {
+        path: PathBuf,
+        group: String,
+        provider: ProviderLabel,
+        token: u64,
+    },
+    UpstreamImport {
+        path: PathBuf,
+    },
+    UpstreamSetRunning {
+        id: String,
+        running: bool,
+    },
+    GroupList,
+    GroupSet {
+        policy: GroupPolicy,
+        socks_port: u16,
+        http_port: u16,
+    },
+    GroupRollback {
+        group: String,
+    },
+    GroupRemove {
+        group: String,
+    },
     Import {
         path: PathBuf,
         group: String,
@@ -644,6 +689,7 @@ struct Slot {
     intent: Mutex<()>,
     runtime: Arc<Mutex<Runtime>>,
     stop_fence: watch::Sender<u64>,
+    relay_gate: ShortMutex<RelayGate>,
     retired: AtomicBool,
     // Small snapshots are copied without awaiting engine work.
     view: ShortMutex<View>,
@@ -657,6 +703,7 @@ impl Slot {
             intent: Mutex::new(()),
             runtime: Arc::new(Mutex::new(Runtime::default())),
             stop_fence: watch::channel(0).0,
+            relay_gate: ShortMutex::default(),
             retired: AtomicBool::new(false),
             view: ShortMutex::default(),
             logs: ShortMutex::default(),
@@ -665,6 +712,24 @@ impl Slot {
         }
     }
     fn publish(&self, runtime: &Runtime, phase: Option<&'static str>) {
+        {
+            let mut gate = short_lock(&self.relay_gate);
+            let owned = gate.process_alive();
+            gate.observe(
+                runtime.last_egress,
+                owned
+                    && phase.is_none()
+                    && runtime.observed_alive
+                    && runtime.recover
+                    && runtime
+                        .health
+                        .as_ref()
+                        .is_some_and(|h| h.status == TunnelStatus::Up)
+                    && runtime.egress.is_some()
+                    && !runtime.egress_failed
+                    && runtime.host_link != HostLink::Down,
+            );
+        }
         *short_lock(&self.view) = View {
             process: Some(phase.unwrap_or_else(|| runtime.process())),
             health: runtime.health.clone(),
@@ -791,6 +856,7 @@ struct PendingPreview {
     path: PathBuf,
     group: String,
     ticket: PreviewTicket,
+    provider: Option<ProviderLabel>,
 }
 pub struct Manager {
     registry: Arc<Registry>,
@@ -802,6 +868,14 @@ pub struct Manager {
     preview: Mutex<Option<PendingPreview>>,
     event_sink: Option<EventSink>,
     egress_probe: Option<Probe>,
+    groups: Mutex<GroupHub>,
+    group_enabled: AtomicBool,
+    group_probe_ids: ShortMutex<BTreeSet<String>>,
+    egress_slots: Semaphore,
+    custom_enabled: AtomicBool,
+    group_sessions: Arc<Semaphore>,
+    custom_probes: Arc<Semaphore>,
+    custom_gates: ShortMutex<BTreeMap<String, SharedGate>>,
 }
 impl Manager {
     pub fn new(registry: Registry, engine: Engine) -> Self {
@@ -815,6 +889,14 @@ impl Manager {
             preview: Mutex::new(None),
             event_sink: None,
             egress_probe: None,
+            groups: Mutex::default(),
+            group_enabled: AtomicBool::new(false),
+            group_probe_ids: ShortMutex::default(),
+            egress_slots: Semaphore::new(8),
+            custom_enabled: AtomicBool::new(false),
+            group_sessions: Arc::new(Semaphore::new(GROUP_SESSIONS)),
+            custom_probes: Arc::new(Semaphore::new(8)),
+            custom_gates: ShortMutex::default(),
         }
     }
     async fn store<T: Send + 'static>(
@@ -981,6 +1063,7 @@ impl Manager {
         restart: bool,
         persisted_only: bool,
     ) -> Result<Value> {
+        short_lock(&slot.relay_gate).reset(true);
         slot.publish(state, Some("starting"));
         let result = async {
             let owned = id.to_owned();
@@ -1079,6 +1162,13 @@ impl Manager {
                 kill_owned(state).await?;
                 bail!("launch superseded");
             }
+            {
+                let mut gate = short_lock(&slot.relay_gate);
+                if let Some(child) = state.child.as_ref() {
+                    gate.attach_pin(child);
+                }
+                gate.reset(false);
+            }
             state.recovery.cancel();
             state.refresh_metrics(Instant::now());
             slot.log("engine ready (process only)");
@@ -1109,6 +1199,7 @@ impl Manager {
         if cancel.requested() {
             return json!({"id":id,"ok":false,"error":"stop superseded"});
         }
+        short_lock(&slot.relay_gate).reset(true);
         let owned = id.to_owned();
         let durable = self
             .store(move |registry| registry.set_desired(&owned, false))
@@ -1174,18 +1265,46 @@ impl Manager {
             {
                 if let (Some(probe), Some(socks_port)) = (&self.egress_probe, state.socks_port)
                     && (!scheduled
-                        || state
-                            .last_egress
-                            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(300)))
+                        || state.last_egress.is_none_or(|at| {
+                            now.duration_since(at)
+                                >= Duration::from_secs(
+                                    if self.group_enabled.load(Ordering::Relaxed)
+                                        && short_lock(&self.group_probe_ids).contains(id)
+                                    {
+                                        30
+                                    } else {
+                                        300
+                                    },
+                                )
+                        }))
                 {
-                    state.last_egress = Some(now);
-                    // No direct probe, only the declared proxy. Failure is not
-                    // used as evidence of host-network availability.
-                    state.egress = None;
-                    state.egress_failed = false;
-                    if let Ok(result) = cancel.wait(probe.check(socks_port)).await {
-                        state.egress_failed = result.is_err();
-                        state.egress = result.ok();
+                    // Fair bounded pool of curl processes; a large imported
+                    // fleet cannot spawn a probe subprocess for every member
+                    // at the same time. Stop cancels queued work.
+                    if let Ok(Ok(Ok(_permit))) = cancel
+                        .wait(timeout(
+                            Duration::from_secs(40),
+                            self.egress_slots.acquire(),
+                        ))
+                        .await
+                    {
+                        slot.reap(state, id, Instant::now());
+                        if state.observed_alive && !cancel.requested() {
+                            state.last_egress = Some(Instant::now());
+                            // No direct probe, only the declared proxy. Failure is not
+                            // evidence of host-network availability.
+                            state.egress = None;
+                            state.egress_failed = false;
+                            if let Ok(result) = cancel.wait(probe.check(socks_port)).await {
+                                state.egress_failed = result.is_err();
+                                state.egress = result.ok();
+                            }
+                        }
+                    } else if !scheduled {
+                        // An explicit Test must not return old reachability as
+                        // evidence for a probe that never started.
+                        state.egress = None;
+                        state.egress_failed = false;
                     }
                 }
             } else {
@@ -1345,6 +1464,7 @@ impl Manager {
             "stop the instance before deleting it"
         );
         let owned = id.clone();
+        short_lock(&slot.relay_gate).reset(true);
         let removed = self.store(move |registry| registry.remove(&owned)).await;
         // Cancel requests admitted before the durable deletion/restaging
         // boundary, including an old Start still looking up the catalog.
@@ -1393,59 +1513,56 @@ impl Manager {
                         })
                 }
                 Request::PreviewImport { path, group } => {
-                    ensure!(path.is_absolute(), "import path must be absolute");
-                    let mut pending = self.preview.lock().await;
-                    // A new preview invalidates the older token even if planning fails.
-                    *pending = None;
-                    let path_for_store = path.clone();
-                    let group_for_store = group.clone();
-                    match self
-                        .store(move |registry| {
-                            registry.preview_ticket(&path_for_store, &group_for_store)
-                        })
-                        .await
-                    {
-                        Ok((rows, ticket)) => {
-                            let mut bytes = [0u8; 8];
-                            getrandom::fill(&mut bytes)
-                                .map_err(|_| anyhow!("preview token RNG unavailable"))?;
-                            let token = u64::from_ne_bytes(bytes);
-                            *pending = Some(PendingPreview {
-                                token,
-                                created: Instant::now(),
-                                path,
-                                group,
-                                ticket,
-                            });
-                            Ok(Reply::success(json!({"token":token,"rows":rows})))
-                        }
-                        Err(error) => Ok(Reply::error(preview_error(&error))),
-                    }
+                    self.preview_import(path, group, None).await
                 }
+                Request::PreviewProviderImport {
+                    path,
+                    group,
+                    provider,
+                } => self.preview_import(path, group, Some(provider)).await,
                 Request::ImportConfirmed { path, group, token } => {
-                    let mut pending = self.preview.lock().await;
-                    if !pending.as_ref().is_some_and(|p| {
-                        p.token == token
-                            && p.path == path
-                            && p.group == group
-                            && p.created.elapsed() <= Duration::from_secs(300)
-                    }) {
-                        return Ok(Reply::error("preview expired or replaced; preview again"));
-                    }
-                    let ticket = pending.take().expect("matched preview").ticket;
-                    drop(pending);
-                    match self
-                        .store(move |registry| registry.import_confirmed(&path, &group, ticket))
-                        .await
-                    {
-                        Ok(items) => Ok(Reply::success(json!(
-                            items.iter().map(|i| self.snapshot(i)).collect::<Vec<_>>()
-                        ))),
-                        Err(_) => Ok(Reply::error(
-                            "preview changed or import failed; preview again",
-                        )),
-                    }
+                    self.confirm_import(path, group, token, None).await
                 }
+                Request::ImportProviderConfirmed {
+                    path,
+                    group,
+                    provider,
+                    token,
+                } => {
+                    self.confirm_import(path, group, token, Some(provider))
+                        .await
+                }
+                Request::SetupStatus => {
+                    self.store(|r| Ok(Reply::success(json!({"dismissed":r.setup_dismissed()?}))))
+                        .await
+                }
+                Request::SetupDismiss => {
+                    self.store(|r| {
+                        r.dismiss_setup()?;
+                        Ok(Reply::success(json!({"dismissed":true})))
+                    })
+                    .await
+                }
+                Request::ProviderList => self.provider_list().await,
+                Request::ProviderLabel { ids, provider } => {
+                    self.store(move |r| {
+                        ProviderStore::new(r).label_wireguard(&ids, provider)?;
+                        Ok(Reply::success(json!({"labeled":ids.len()})))
+                    })
+                    .await
+                }
+                Request::UpstreamImport { path } => self.import_upstream(path).await,
+                Request::UpstreamSetRunning { id, running } => {
+                    self.upstream_running(id, running).await
+                }
+                Request::GroupList => self.group_list().await,
+                Request::GroupSet {
+                    policy,
+                    socks_port,
+                    http_port,
+                } => self.group_set(policy, socks_port, http_port).await,
+                Request::GroupRollback { group } => self.group_rollback(group).await,
+                Request::GroupRemove { group } => self.group_remove(group).await,
                 Request::Edit {
                     id,
                     name,
@@ -1457,6 +1574,10 @@ impl Manager {
                     let mut cancel = self.cancel(&slot, admitted);
                     let _intent = cancel.wait(slot.intent.lock()).await?;
                     ensure!(!cancel.requested(), "edit superseded");
+                    // Any group change revokes old leases and requires fresh health.
+                    if group.is_some() {
+                        short_lock(&slot.relay_gate).reset(false);
+                    }
                     self.store(move |registry| {
                         registry.edit(
                             &id,
@@ -1482,6 +1603,89 @@ impl Manager {
         result.unwrap_or_else(|_| {
             Reply::error("request failed; check selection, registry, or engine")
         })
+    }
+
+    async fn preview_import(
+        &self,
+        path: PathBuf,
+        group: String,
+        provider: Option<ProviderLabel>,
+    ) -> Result<Reply> {
+        ensure!(path.is_absolute(), "import path must be absolute");
+        let mut pending = self.preview.lock().await;
+        *pending = None;
+        let path_for_store = path.clone();
+        let group_for_store = group.clone();
+        match self
+            .store(move |r| r.preview_ticket(&path_for_store, &group_for_store))
+            .await
+        {
+            Ok((rows, ticket)) => {
+                let mut bytes = [0u8; 8];
+                getrandom::fill(&mut bytes)
+                    .map_err(|_| anyhow!("preview token RNG unavailable"))?;
+                let token = u64::from_ne_bytes(bytes);
+                *pending = Some(PendingPreview {
+                    token,
+                    created: Instant::now(),
+                    path,
+                    group,
+                    ticket,
+                    provider,
+                });
+                Ok(Reply::success(json!({"token":token,"rows":rows})))
+            }
+            Err(error) => Ok(Reply::error(preview_error(&error))),
+        }
+    }
+    async fn confirm_import(
+        &self,
+        path: PathBuf,
+        group: String,
+        token: u64,
+        provider: Option<ProviderLabel>,
+    ) -> Result<Reply> {
+        let mut pending = self.preview.lock().await;
+        if !pending.as_ref().is_some_and(|p| {
+            p.token == token
+                && p.path == path
+                && p.group == group
+                && p.provider == provider
+                && p.created.elapsed() <= Duration::from_secs(300)
+        }) {
+            return Ok(Reply::error("preview expired or replaced; preview again"));
+        }
+        let ticket = pending.take().expect("matched preview").ticket;
+        drop(pending);
+        let rows = match self
+            .store(move |r| r.import_confirmed(&path, &group, ticket))
+            .await
+        {
+            Ok(items) => items,
+            Err(_) => {
+                return Ok(Reply::error(
+                    "preview changed or import failed; preview again",
+                ));
+            }
+        };
+        if let Some(provider) = provider {
+            let ids = rows.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+            if self
+                .store(move |r| ProviderStore::new(r).label_wireguard(&ids, provider))
+                .await
+                .is_err()
+            {
+                // Imported profiles already exist; never falsely claim rollback
+                // or invite the user to import the same IDs again.
+                return Ok(Reply {
+                    ok: false,
+                    data: json!({"error":"profiles imported; provider label not saved","imported":rows.iter().map(|i|self.snapshot(i)).collect::<Vec<_>>()}),
+                });
+            }
+        }
+        Ok(Reply::success(json!(
+            rows.iter().map(|i| self.snapshot(i)).collect::<Vec<_>>()
+        )))
     }
 
     async fn restore(self: &Arc<Self>) -> Result<()> {
@@ -1577,6 +1781,7 @@ impl Manager {
 
     async fn shutdown(&self) -> Result<()> {
         self.shutdown_signal.send_replace(true);
+        self.shutdown_groups().await;
         let slots = short_lock(&self.slots)
             .values()
             .cloned()
@@ -1907,6 +2112,7 @@ pub async fn serve(state: &Path, engine: Engine, egress_probe: Option<Probe>) ->
     ));
     manager.egress_probe = egress_probe;
     let manager = Arc::new(manager);
+    manager.restore_groups().await;
     let mut requested_shutdown = manager.shutdown_signal.subscribe();
     let mut clients = JoinSet::new();
     let mut jobs = JoinSet::new();
@@ -1929,6 +2135,7 @@ pub async fn serve(state: &Path, engine: Engine, egress_probe: Option<Probe>) ->
                     last_link = now;
                 }
                 manager.schedule_maintenance(&mut jobs, now, link);
+                manager.schedule_groups(&mut jobs, now);
             }
             _ = clients.join_next(), if !clients.is_empty() => {},
             _ = jobs.join_next(), if !jobs.is_empty() => {},
@@ -2787,9 +2994,65 @@ mod tests {
     }
 
     const MOCK: &str = include_str!("../tests/fixtures/mock_engine.py");
-    // Registry ports are intentionally deterministic. These two tests run
-    // independent 3-port ranges at different times in the same test process.
-    static FIXTURE_PORTS: Mutex<()> = Mutex::const_new(());
+
+    #[tokio::test]
+    async fn provider_preview_token_binds_provider_and_preserves_legacy_catalog() {
+        let _ports = FIXTURE_PORTS.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Registry::open(&temp.path().join("state")).unwrap();
+        let manager = Arc::new(Manager::new(
+            registry,
+            Engine::new(PathBuf::from("/bin/false")).unwrap(),
+        ));
+        let path = profiles(temp.path(), 9);
+        let preview = manager
+            .dispatch(Request::PreviewProviderImport {
+                path: path.clone(),
+                group: "lab".into(),
+                provider: ProviderLabel::Mullvad,
+            })
+            .await;
+        assert!(preview.ok);
+        let token = preview.data["token"].as_u64().unwrap();
+        assert!(
+            !manager
+                .dispatch(Request::ImportProviderConfirmed {
+                    path: path.clone(),
+                    group: "lab".into(),
+                    provider: ProviderLabel::Proton,
+                    token
+                })
+                .await
+                .ok
+        );
+        assert!(
+            !manager
+                .dispatch(Request::ImportConfirmed {
+                    path: path.clone(),
+                    group: "lab".into(),
+                    token
+                })
+                .await
+                .ok
+        );
+        assert_eq!(manager.dispatch(Request::List).await.data, json!([]));
+        assert!(
+            manager
+                .dispatch(Request::ImportProviderConfirmed {
+                    path,
+                    group: "lab".into(),
+                    provider: ProviderLabel::Mullvad,
+                    token
+                })
+                .await
+                .ok
+        );
+        let labels = manager.dispatch(Request::ProviderList).await;
+        assert!(labels.ok);
+        assert_eq!(labels.data["wireguard_labels"]["alpha"], "mullvad");
+        assert_eq!(labels.data["upstreams"], json!([]));
+        assert!(!manager.registry.get("alpha").unwrap().desired_running);
+    }
 
     #[tokio::test]
     async fn fixture_three_independent_children_and_durable_stop() {

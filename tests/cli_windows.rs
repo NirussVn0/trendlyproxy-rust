@@ -336,3 +336,131 @@ fn native_windows_three_engine_ipc_and_job_cleanup() {
     assert!(restored.wait(Duration::from_secs(20)));
     detached_roundtrip(&f);
 }
+
+// Exercises new v0.2 sidecars through the real owner-only IPC, with a
+// verified native engine and no WireGuard peer or public network. In this
+// case no group member can acquire a fresh egress lease, so even an explicit
+// failover policy must never connect to the host canary.
+#[test]
+#[ignore = "requires native Windows x64 and verified pinned engine executable"]
+fn native_windows_provider_group_fail_closed_and_restore() {
+    let f = Fixture::new();
+    let mut daemon = f.daemon();
+    assert!(f.run(&["import", f.inputs.to_str().unwrap(), "--group", "lab"])["ok"] == true);
+    f.run(&["provider", "label", "mullvad", "alpha"]);
+    f.run(&["provider", "label", "proton", "beta"]);
+    let providers = f.run(&["provider", "list"]);
+    assert_eq!(providers["data"]["wireguard_labels"]["alpha"], "mullvad");
+    assert_eq!(providers["data"]["wireguard_labels"]["beta"], "proton");
+    let mut held = Vec::new();
+    for port in 22000..=22999 {
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            held.push((port, listener));
+            if held.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(held.len(), 2);
+    let (socks, http) = (held[0].0, held[1].0);
+    let (socks_text, http_text) = (socks.to_string(), http.to_string());
+    drop(held);
+    let config = [
+        "group",
+        "set",
+        "lab",
+        "--socks-port",
+        &socks_text,
+        "--http-port",
+        &http_text,
+        "--preferred",
+        "alpha",
+        "--mode",
+        "schedule",
+        "--interval-secs",
+        "60",
+        "--allow-failover",
+    ];
+    let group = f.run(&config);
+    assert!(group["ok"] == true);
+    f.run(&["start", "alpha"]);
+    f.run(&["start", "beta"]);
+    let rows = f.list();
+    for id in ["alpha", "beta"] {
+        assert_eq!(row(&rows, id)["process"], "running");
+        assert_eq!(row(&rows, id)["desired_running"], true);
+    }
+    // A missing HTTPS probe must refuse import before saving anything.
+    let mut refused = Owned::spawn(&mut f.command(&[
+        "provider",
+        "upstream-import",
+        f.inputs.join("not-saved.toml").to_str().unwrap(),
+    ]));
+    assert!(!refused.wait(Duration::from_secs(5)));
+    assert_eq!(
+        f.run(&["provider", "list"])["data"]["upstreams"],
+        serde_json::json!([])
+    );
+    let canary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let target = canary.local_addr().unwrap().port();
+    let blocked = || {
+        let mut h = TcpStream::connect((Ipv4Addr::LOCALHOST, http)).unwrap();
+        h.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            h,
+            "CONNECT 127.0.0.1:{target} HTTP/1.1\r\nHost: 127.0.0.1:{target}\r\n\r\n"
+        )
+        .unwrap();
+        let mut prefix = [0; 12];
+        h.read_exact(&mut prefix).unwrap();
+        assert_eq!(
+            &prefix, b"HTTP/1.1 503",
+            "expected explicit no-eligible-member refusal"
+        );
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, socks)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut reply = [0; 2];
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, [5, 0]);
+        let [hi, lo] = target.to_be_bytes();
+        s.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo]).unwrap();
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 5);
+        assert_ne!(reply[1], 0);
+        assert!(canary.accept().is_err(), "group leaked onto host");
+    };
+    blocked();
+    f.run(&["stop", "--all"]);
+    f.run(&["shutdown"]);
+    assert!(daemon.wait(Duration::from_secs(20)));
+    let mut restored = f.daemon();
+    let groups = f.run(&["group", "list"]);
+    let saved = &groups["data"][0];
+    assert_eq!(saved["policy"]["group"], "lab");
+    assert_eq!(saved["policy"]["preferred"], "alpha");
+    assert_eq!(saved["policy"]["allow_failover"], true);
+    assert_eq!(
+        saved["policy"]["mode"],
+        serde_json::json!({"kind":"scheduled","schedule":{"kind":"interval","seconds":60}})
+    );
+    assert_eq!(saved["socks_port"], socks);
+    assert_eq!(saved["http_port"], http);
+    assert!(saved["selected"].is_null());
+    assert_eq!(
+        f.run(&["provider", "list"])["data"]["wireguard_labels"],
+        providers["data"]["wireguard_labels"]
+    );
+    assert!(
+        f.list()
+            .iter()
+            .all(|r| r["desired_running"] == false && r["process"] == "stopped")
+    );
+    blocked();
+    f.run(&["group", "remove", "lab", "--yes"]);
+    assert_eq!(f.run(&["group", "list"])["data"], serde_json::json!([]));
+    assert!(!open(socks) && !open(http));
+    f.run(&["shutdown"]);
+    assert!(restored.wait(Duration::from_secs(20)));
+}

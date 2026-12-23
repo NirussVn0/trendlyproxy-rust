@@ -9,12 +9,18 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
 
 #[derive(Clone)]
 pub struct Probe {
     executable: PathBuf,
     url: String,
+    #[cfg(test)]
+    test_ca: Option<PathBuf>,
 }
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct ProbeResult {
@@ -52,13 +58,25 @@ impl Probe {
             .canonicalize()
             .context("system curl unavailable")?;
         ensure!(executable.is_file(), "system curl unavailable");
-        Ok(Self { executable, url })
+        Ok(Self {
+            executable,
+            url,
+            #[cfg(test)]
+            test_ca: None,
+        })
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_test_ca(url: String, ca: PathBuf) -> Result<Self> {
+        let mut probe = Self::new(url)?;
+        probe.test_ca = Some(ca);
+        Ok(probe)
     }
     fn args(&self, socks_port: u16) -> Result<Vec<String>> {
         if socks_port == 0 {
             bail!("invalid local proxy port");
         }
-        Ok(vec![
+        #[allow(unused_mut)]
+        let mut args = vec![
             // --disable must be the first option to ignore user curlrc.
             "--disable".into(),
             "--silent".into(),
@@ -79,17 +97,56 @@ impl Probe {
             "\n%{http_code} %{time_starttransfer}\n".into(),
             "--url".into(),
             self.url.clone(),
-        ])
+        ];
+        #[cfg(test)]
+        if let Some(ca) = &self.test_ca {
+            args.extend([
+                "--cacert".into(),
+                ca.to_str().context("test CA path UTF-8")?.into(),
+            ]);
+        }
+        Ok(args)
     }
     pub async fn check(&self, socks_port: u16) -> Result<ProbeResult> {
         self.check_command(Command::new(&self.executable), socks_port)
             .await
     }
-    async fn check_command(&self, mut command: Command, socks_port: u16) -> Result<ProbeResult> {
+    // Authentication for the one-shot local test listener only. The token is
+    // a random hex value, never the caller's upstream credential. Use stdin
+    // to curl, not argv, environment, log output or a temporary file.
+    pub(crate) async fn check_authenticated(
+        &self,
+        socks_port: u16,
+        token: &str,
+    ) -> Result<ProbeResult> {
+        ensure!(
+            token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid probe token"
+        );
+        let input = format!("proxy-user = \"probe:{token}\"\n");
+        self.check_with_input(Command::new(&self.executable), socks_port, Some(input))
+            .await
+    }
+    async fn check_command(&self, command: Command, socks_port: u16) -> Result<ProbeResult> {
+        self.check_with_input(command, socks_port, None).await
+    }
+    async fn check_with_input(
+        &self,
+        mut command: Command,
+        socks_port: u16,
+        input: Option<String>,
+    ) -> Result<ProbeResult> {
+        command.args(self.args(socks_port)?);
+        if input.is_some() {
+            command.args(["--config", "-", "--socks5-basic"]);
+        }
         command
-            .args(self.args(socks_port)?)
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
@@ -99,6 +156,14 @@ impl Probe {
         }
         let mut child = command.spawn().context("cannot start tunnel probe")?;
         timeout(Duration::from_secs(10), async {
+            if let Some(input) = input {
+                let mut stdin = child.stdin.take().context("missing probe stdin")?;
+                stdin
+                    .write_all(input.as_bytes())
+                    .await
+                    .context("probe authentication input failed")?;
+                drop(stdin);
+            }
             let mut bytes = Vec::new();
             child
                 .stdout
@@ -187,6 +252,53 @@ printf 'SYNTHETIC STDERR CANARY\n' >&2
             "192.0.2.7".parse::<IpAddr>().unwrap()
         );
     }
+    #[tokio::test]
+    async fn authenticated_probe_uses_stdin_token_and_never_falls_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let canary = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target = canary.local_addr().unwrap().port();
+        let port = server.local_addr().unwrap().port();
+        let token = "a".repeat(64);
+        let expected = token.clone();
+        let fixture = tokio::spawn(async move {
+            let (mut stream, _) = server.accept().await.unwrap();
+            let mut header = [0; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], 5);
+            let mut methods = vec![0; header[1] as usize];
+            stream.read_exact(&mut methods).await.unwrap();
+            assert!(methods.contains(&2));
+            stream.write_all(&[5, 2]).await.unwrap();
+            let mut head = [0; 2];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[0], 1);
+            let mut username = vec![0; head[1] as usize];
+            stream.read_exact(&mut username).await.unwrap();
+            let len = stream.read_u8().await.unwrap();
+            let mut password = vec![0; len as usize];
+            stream.read_exact(&mut password).await.unwrap();
+            assert_eq!(username, b"probe");
+            assert_eq!(password, expected.as_bytes());
+            stream.write_all(&[1, 1]).await.unwrap(); // refuse authentication
+        });
+        let probe = Probe::new(format!("https://127.0.0.1:{target}/ip")).unwrap();
+        assert!(probe.check_authenticated(port, &token).await.is_err());
+        timeout(Duration::from_secs(2), fixture)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            timeout(Duration::from_millis(200), canary.accept())
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn actual_curl_never_falls_back_after_loopback_proxy_refusal() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

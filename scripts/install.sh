@@ -6,6 +6,7 @@ prefix=${HOME:?HOME is required}/.local
 service=no
 remove_service=no
 mode=install
+manager_version=0.2.0
 usage() {
     echo 'Usage: install.sh [--prefix ABS_DIR] [--service] TRENDPROXY_BIN WGPROXYRS_BIN'
     echo '       install.sh [--prefix ABS_DIR] --rollback | --uninstall'
@@ -25,7 +26,7 @@ while [ "$#" -gt 0 ]; do
         *) break;;
     esac
 done
-[ "$(uname -s)" = Linux ] || die 'Linux is required'
+[ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || die 'Linux x86_64 is required'
 case "$prefix" in /*) ;; *) die 'prefix must be absolute';; esac
 [ "$prefix" != / ] || die 'refusing root prefix'
 prefix=${prefix%/}
@@ -50,7 +51,10 @@ service_paths() {
 }
 parse_release_id() {
     release_name=$1
-    case "$release_name" in 0.1.0-*-*) ;; *) die 'invalid release identifier';; esac
+    expected_version=${release_name%%-*}
+    # A prior v0.1 installation remains a rollback source; all other formats
+    # are rejected. New installs are pinned separately to manager_version.
+    case "$release_name" in 0.1.0-*-*|0.2.0-*-*) ;; *) die 'invalid release identifier';; esac
     release_rest=${release_name#*-}
     expected_manager=${release_rest%%-*}
     expected_engine=${release_rest#*-}
@@ -93,19 +97,35 @@ if [ -e "$lock" ]; then
 fi
 exec 9>>"$lock"
 flock -n 9 || die 'another installer is running'
+require_x64_elf() {
+    magic=$(od -An -v -tx1 -N6 -- "$1" | tr -d ' \n')
+    machine=$(od -An -v -tx1 -j18 -N2 -- "$1" | tr -d ' \n')
+    [ "$magic" = 7f454c460201 ] && [ "$machine" = 3e00 ] || die 'artifact must be an x86-64 ELF'
+}
+check_pair_versions() {
+    # Trusted executable bytes were staged/checked for the current install,
+    # or verified against their full release digests before rollback.
+    manager_output=$(timeout --kill-after=2 10 "$1/trendproxy" --version 2>/dev/null) || die 'manager version check failed'
+    [ "$manager_output" = "trendproxy $2" ] || die 'manager version mismatch'
+    engine_output=$(timeout --kill-after=2 10 "$1/wgproxyrs" --version 2>/dev/null) || die 'engine version check failed'
+    case "$engine_output" in 'wgproxyrs 0.3.0'|'wgproxyrs 0.3.0+trendproxy.metrics.1') ;; *) die 'engine version mismatch';; esac
+}
 verify_release() {
     release_path=$1
     parse_release_id "${release_path##*/}"
+    trusted_dir "$release_path"
     for verify_bin in trendproxy wgproxyrs; do
         verify_file=$release_path/$verify_bin
         [ -f "$verify_file" ] && [ ! -L "$verify_file" ] && [ -x "$verify_file" ] || die 'release executable missing or unsafe'
         [ "$(stat -c %u "$verify_file")" = "$(id -u)" ] || die 'release executable not owner-controlled'
         verify_mode=$(stat -c %a "$verify_file")
         [ "$((0$verify_mode & 06022))" -eq 0 ] || die 'release executable permissions unsafe'
+        require_x64_elf "$verify_file"
     done
     actual_manager=$(sha256sum "$release_path/trendproxy" | cut -d ' ' -f 1)
     actual_engine=$(sha256sum "$release_path/wgproxyrs" | cut -d ' ' -f 1)
     [ "$actual_manager" = "$expected_manager" ] && [ "$actual_engine" = "$expected_engine" ] || die 'release digest mismatch'
+    check_pair_versions "$release_path" "$expected_version"
 }
 check_pointer() {
     p=$1
@@ -299,18 +319,18 @@ fi
 manager=$1 engine=$2
 for src in "$manager" "$engine"; do
     [ -f "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] || die 'artifact must be a readable regular file'
-    [ "$(od -An -tx1 -N4 "$src" | tr -d ' \n')" = 7f454c46 ] || die 'artifact is not ELF'
+    require_x64_elf "$src"
 done
 mkdir "$stage/release"
 install -m 0700 -- "$manager" "$stage/release/trendproxy"
 install -m 0700 -- "$engine" "$stage/release/wgproxyrs"
 # These are operator-trusted local executables; a version check is not authenticity verification.
-[ "$("$stage/release/trendproxy" --version)" = 'trendproxy 0.1.0' ] || die 'manager version mismatch'
-engine_version=$("$stage/release/wgproxyrs" --version)
-case "$engine_version" in 'wgproxyrs 0.3.0'|'wgproxyrs 0.3.0+trendproxy.metrics.1') ;; *) die 'engine version mismatch';; esac
+require_x64_elf "$stage/release/trendproxy"
+require_x64_elf "$stage/release/wgproxyrs"
+check_pair_versions "$stage/release" "$manager_version"
 manager_sha=$(sha256sum "$stage/release/trendproxy" | cut -d ' ' -f 1)
 engine_sha=$(sha256sum "$stage/release/wgproxyrs" | cut -d ' ' -f 1)
-release=0.1.0-$manager_sha-$engine_sha
+release=$manager_version-$manager_sha-$engine_sha
 if [ -e "$releases/$release" ] || [ -L "$releases/$release" ]; then
     [ -d "$releases/$release" ] && [ ! -L "$releases/$release" ] || die 'release path collision'
     verify_release "$releases/$release"

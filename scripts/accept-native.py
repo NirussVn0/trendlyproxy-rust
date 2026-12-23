@@ -1026,8 +1026,8 @@ def main():
                 before = routes_snapshot(ip)
                 manager = absolute_executable(args.manager, "trendproxy")
                 code, version = capture([str(manager), "--version"], timeout=5, limit=128)
-                check(code == 0 and version.strip() == b"trendproxy 0.1.0", "unexpected manager version")
-                report["manager"] = {"version": "0.1.0", "sha256": sha256_file(manager)}
+                check(code == 0 and version.strip() == b"trendproxy 0.2.0", "unexpected manager version")
+                report["manager"] = {"version": "0.2.0", "sha256": sha256_file(manager)}
                 url, curl, host_ip = None, None, None
                 if args.fixture:
                     engine, profiles = fixture_profiles(root)

@@ -1,5 +1,19 @@
 //! Terminal client of the local daemon. No engine or connection is started here.
-use crate::daemon::{self, Reply, Request, Selector};
+mod settings;
+mod setup;
+
+use self::{
+    settings::{
+        GroupCommand, GroupConfig, GroupView, ProviderSummary, SettingsTab, decode_groups,
+        decode_providers, parse_group_form, settings_page,
+    },
+    setup::{PROVIDER_OPTIONS, Setup, SetupImport, SetupStep, setup_page},
+};
+use crate::{
+    daemon::{self, Reply, Request, Selector},
+    group_policy::{GroupPolicy, Mode, NextRotation, Schedule},
+    registry::providers::ProviderLabel,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use crossterm::{
     cursor::Show,
@@ -31,7 +45,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{sync::mpsc, task::JoinSet, time::MissedTickBehavior};
 
@@ -182,13 +196,16 @@ enum Page {
     Logs,
     Health,
     Help,
+    Settings,
+    Setup,
 }
-const PAGES: [(Page, &str); 5] = [
+const PAGES: [(Page, &str); 6] = [
     (Page::Fleet, "1 Fleet"),
     (Page::Detail, "2 Detail"),
     (Page::Logs, "3 Logs"),
     (Page::Health, "4 Health"),
     (Page::Help, "5 Help"),
+    (Page::Settings, "6 Settings"),
 ];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Sort {
@@ -249,6 +266,7 @@ impl Lifecycle {
 struct Import {
     path: PathBuf,
     group: String,
+    setup: Option<SetupImport>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Edit {
@@ -261,44 +279,69 @@ struct Edit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Operation {
     Lifecycle(Lifecycle, Vec<String>),
+    SetupLifecycle {
+        verb: Lifecycle,
+        session: u64,
+        id: String,
+    },
     Preview(Import),
     Import(Import, u64),
     Edit(Edit),
     Delete(String),
+    UpstreamImport(PathBuf),
+    UpstreamRunning {
+        id: String,
+        running: bool,
+    },
+    GroupSave(Box<GroupConfig>),
+    GroupRollback(String),
+    GroupRemove(String),
 }
 impl Operation {
     fn name(&self) -> &'static str {
         match self {
-            Self::Lifecycle(action, _) => action.name(),
+            Self::Lifecycle(action, _) | Self::SetupLifecycle { verb: action, .. } => action.name(),
             Self::Preview(_) => "Preview import",
             Self::Import(..) => "Import",
             Self::Edit(_) => "Save details",
             Self::Delete(_) => "Delete",
+            Self::UpstreamImport(_) => "Test and import upstream",
+            Self::UpstreamRunning { running: true, .. } => "Enable upstream",
+            Self::UpstreamRunning { running: false, .. } => "Disable upstream",
+            Self::GroupSave(_) => "Save group",
+            Self::GroupRollback(_) => "Roll back group",
+            Self::GroupRemove(_) => "Remove group endpoint",
         }
     }
     fn request(&self) -> Request {
         match self {
-            Self::Lifecycle(action, ids) => {
-                let selector = if let [id] = ids.as_slice() {
-                    Selector::Id(id.clone())
-                } else {
-                    Selector::Ids(ids.clone())
-                };
-                match action {
-                    Lifecycle::Start => Request::Start(selector),
-                    Lifecycle::Stop => Request::Stop(selector),
-                    Lifecycle::Restart => Request::Restart(selector),
-                    Lifecycle::Test => Request::Test(selector),
-                }
+            Self::Lifecycle(action, ids) => lifecycle_request(*action, ids),
+            Self::SetupLifecycle { verb, id, .. } => {
+                lifecycle_request(*verb, std::slice::from_ref(id))
             }
-            Self::Preview(i) => Request::PreviewImport {
-                path: i.path.clone(),
-                group: i.group.clone(),
+            Self::Preview(i) => match &i.setup {
+                Some(setup) => Request::PreviewProviderImport {
+                    path: i.path.clone(),
+                    group: i.group.clone(),
+                    provider: setup.provider,
+                },
+                None => Request::PreviewImport {
+                    path: i.path.clone(),
+                    group: i.group.clone(),
+                },
             },
-            Self::Import(i, token) => Request::ImportConfirmed {
-                path: i.path.clone(),
-                group: i.group.clone(),
-                token: *token,
+            Self::Import(i, token) => match &i.setup {
+                Some(setup) => Request::ImportProviderConfirmed {
+                    path: i.path.clone(),
+                    group: i.group.clone(),
+                    provider: setup.provider,
+                    token: *token,
+                },
+                None => Request::ImportConfirmed {
+                    path: i.path.clone(),
+                    group: i.group.clone(),
+                    token: *token,
+                },
             },
             Self::Edit(e) => Request::Edit {
                 id: e.id.clone(),
@@ -308,21 +351,71 @@ impl Operation {
                 tags: e.tags.clone(),
             },
             Self::Delete(id) => Request::Delete { id: id.clone() },
+            Self::UpstreamImport(path) => Request::UpstreamImport { path: path.clone() },
+            Self::UpstreamRunning { id, running } => Request::UpstreamSetRunning {
+                id: id.clone(),
+                running: *running,
+            },
+            Self::GroupSave(config) => Request::GroupSet {
+                policy: config.policy.clone(),
+                socks_port: config.socks_port,
+                http_port: config.http_port,
+            },
+            Self::GroupRollback(group) => Request::GroupRollback {
+                group: group.clone(),
+            },
+            Self::GroupRemove(group) => Request::GroupRemove {
+                group: group.clone(),
+            },
+        }
+    }
+    fn setup_session(&self) -> Option<u64> {
+        match self {
+            Self::SetupLifecycle { session, .. } => Some(*session),
+            Self::Preview(import) | Self::Import(import, _) => {
+                import.setup.as_ref().map(|s| s.session)
+            }
+            _ => None,
+        }
+    }
+    fn lifecycle(&self) -> Option<(Lifecycle, &[String])> {
+        match self {
+            Self::Lifecycle(verb, ids) => Some((*verb, ids)),
+            Self::SetupLifecycle { verb, id, .. } => Some((*verb, std::slice::from_ref(id))),
+            _ => None,
         }
     }
     fn touches(&self, id: &str) -> bool {
         match self {
             Self::Lifecycle(_, ids) => ids.iter().any(|i| i == id),
+            Self::SetupLifecycle { id: target, .. } => target == id,
             Self::Edit(e) => e.id == id,
             Self::Delete(target) => target == id,
             _ => false,
         }
     }
 }
+fn lifecycle_request(verb: Lifecycle, ids: &[String]) -> Request {
+    let selector = if let [id] = ids {
+        Selector::Id(id.clone())
+    } else {
+        Selector::Ids(ids.to_vec())
+    };
+    match verb {
+        Lifecycle::Start => Request::Start(selector),
+        Lifecycle::Stop => Request::Stop(selector),
+        Lifecycle::Restart => Request::Restart(selector),
+        Lifecycle::Test => Request::Test(selector),
+    }
+}
 #[derive(Debug, Clone)]
 enum Work {
     Refresh,
     Logs(String),
+    Groups,
+    Providers,
+    SetupStatus,
+    SetupDismiss,
     Apply(Operation),
 }
 impl Work {
@@ -330,13 +423,22 @@ impl Work {
         match self {
             Self::Refresh => Request::List,
             Self::Logs(id) => Request::Logs(Selector::Id(id.clone())),
+            Self::Groups => Request::GroupList,
+            Self::Providers => Request::ProviderList,
+            Self::SetupStatus => Request::SetupStatus,
+            Self::SetupDismiss => Request::SetupDismiss,
             Self::Apply(op) => op.request(),
         }
     }
     fn read_only(&self) -> bool {
         matches!(
             self,
-            Self::Refresh | Self::Logs(_) | Self::Apply(Operation::Preview(_))
+            Self::Refresh
+                | Self::Logs(_)
+                | Self::Groups
+                | Self::Providers
+                | Self::SetupStatus
+                | Self::Apply(Operation::Preview(_))
         )
     }
 }
@@ -355,8 +457,10 @@ enum Action {
     Sort,
     Select,
     Help,
+    Setup,
+    Settings,
 }
-const COMMANDS: [(Action, &str, &str); 13] = [
+const COMMANDS: [(Action, &str, &str); 15] = [
     (Action::Start, "S", "Start selected"),
     (Action::Stop, "X", "Stop selected"),
     (Action::Restart, "R", "Restart selected"),
@@ -370,12 +474,16 @@ const COMMANDS: [(Action, &str, &str); 13] = [
     (Action::Sort, "G", "Change sort"),
     (Action::Select, "A", "Select all visible"),
     (Action::Help, "?", "Keyboard help"),
+    (Action::Setup, "W", "Run setup wizard"),
+    (Action::Settings, "6", "Open settings"),
 ];
 #[derive(Debug, Clone)]
 enum FormKind {
     Filter,
-    Import,
+    Import(Option<SetupImport>),
     Edit(Box<Instance>),
+    Upstream,
+    Group(Option<Box<GroupConfig>>),
 }
 #[derive(Debug, Clone)]
 struct Field {
@@ -495,6 +603,15 @@ enum Tap {
     Submit,
     Cancel,
     Field(usize),
+    SetupProvider(usize),
+    SetupProfile(usize),
+    SetupNext,
+    SetupSkip,
+    SettingsTab(SettingsTab),
+    GroupSelect(String),
+    GroupCommand(GroupCommand),
+    ImportUpstream,
+    UpstreamRunning(bool),
 }
 #[derive(Default)]
 struct Hits {
@@ -553,6 +670,21 @@ struct App {
     logs_running: bool,
     refresh_after_job: bool,
     uptime_secs: Option<u64>,
+    initial_catalog_seen: bool,
+    check_setup_status: bool,
+    setup_dismiss_running: bool,
+    setup_counter: u64,
+    setup: Option<Setup>,
+    settings_tab: SettingsTab,
+    groups: Option<Vec<GroupView>>,
+    group_focus: Option<String>,
+    groups_running: bool,
+    groups_unavailable: bool,
+    providers: Option<ProviderSummary>,
+    upstream_focus: Option<String>,
+    providers_running: bool,
+    providers_unavailable: bool,
+    refresh_settings: bool,
 }
 impl App {
     fn new(demo: bool, colors: bool) -> Self {
@@ -579,6 +711,21 @@ impl App {
             logs_running: false,
             refresh_after_job: false,
             uptime_secs: None,
+            initial_catalog_seen: false,
+            check_setup_status: false,
+            setup_dismiss_running: false,
+            setup_counter: 0,
+            setup: None,
+            settings_tab: SettingsTab::General,
+            groups: None,
+            group_focus: None,
+            groups_running: false,
+            groups_unavailable: false,
+            providers: None,
+            upstream_focus: None,
+            providers_running: false,
+            providers_unavailable: false,
+            refresh_settings: false,
         }
     }
     fn notice(&mut self, tone: Tone, text: impl Into<String>) {
@@ -641,6 +788,15 @@ impl App {
         }
     }
     fn select_page(&mut self, page: Page) -> Intent {
+        if page == Page::Setup {
+            return self.open_setup();
+        }
+        if page == Page::Settings {
+            return self.select_settings(self.settings_tab);
+        }
+        if self.page == Page::Setup {
+            self.setup = None;
+        }
         self.page = page;
         self.log_scroll = 0;
         if page == Page::Logs
@@ -714,19 +870,7 @@ impl App {
                     Intent::Work(Work::Apply(op))
                 }
             }
-            Action::Import => {
-                if self.may_control() {
-                    self.dialog = Some(Dialog::Form(Form {
-                        kind: FormKind::Import,
-                        fields: vec![
-                            Field::new("Directory", "", 1024),
-                            Field::new("Group", "default", 64),
-                        ],
-                        focus: 0,
-                    }));
-                }
-                Intent::Draw
-            }
+            Action::Import => self.import_form(None),
             Action::Edit => {
                 if self.may_control()
                     && let Some(row) = self.active().cloned()
@@ -796,6 +940,8 @@ impl App {
                 Intent::Draw
             }
             Action::Help => self.select_page(Page::Help),
+            Action::Setup => self.open_setup(),
+            Action::Settings => self.select_page(Page::Settings),
         }
     }
     fn toggle(&mut self, id: String) {
@@ -810,7 +956,7 @@ impl App {
                 self.first = 0;
                 Intent::Draw
             }
-            FormKind::Import => {
+            FormKind::Import(setup) => {
                 let path = form.fields[0].text.trim();
                 let group = form.fields[1].text.trim();
                 if path.is_empty() || group.is_empty() {
@@ -822,10 +968,56 @@ impl App {
                     Ok(path) => Intent::Work(Work::Apply(Operation::Preview(Import {
                         path,
                         group: group.into(),
+                        setup: setup.clone(),
                     }))),
                     Err(_) => {
                         self.dialog = Some(Dialog::Form(form));
                         self.notice(Tone::Bad, "Cannot resolve this directory.");
+                        Intent::Draw
+                    }
+                }
+            }
+            FormKind::Upstream => {
+                let Some(path) = form
+                    .fields
+                    .first()
+                    .map(|f| f.text.trim())
+                    .filter(|p| !p.is_empty())
+                else {
+                    self.dialog = Some(Dialog::Form(form));
+                    self.notice(Tone::Warn, "A private draft file is required.");
+                    return Intent::Draw;
+                };
+                match absolute_import_path(path) {
+                    Ok(path) => Intent::Work(Work::Apply(Operation::UpstreamImport(path))),
+                    Err(_) => {
+                        self.dialog = Some(Dialog::Form(form));
+                        self.notice(Tone::Bad, "Cannot resolve this file path.");
+                        Intent::Draw
+                    }
+                }
+            }
+            FormKind::Group(existing) => {
+                match parse_group_form(&form) {
+                    Ok(config) => {
+                        let latest = self
+                            .groups
+                            .as_ref()
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|view| view.config.policy.group == config.policy.group)
+                            })
+                            .map(|view| &view.config);
+                        if self.groups.is_none() || latest != existing.as_deref() {
+                            self.notice(Tone::Warn, "Group settings changed or already exist. Refresh and reopen the form.");
+                            Intent::Draw
+                        } else {
+                            Intent::Work(Work::Apply(Operation::GroupSave(Box::new(config))))
+                        }
+                    }
+                    Err(error) => {
+                        self.dialog = Some(Dialog::Form(form));
+                        self.notice(Tone::Warn, error);
                         Intent::Draw
                     }
                 }
@@ -962,6 +1154,80 @@ impl App {
                 _ => return Intent::Ignore,
             }
         }
+        if self.page == Page::Setup {
+            match key.code {
+                KeyCode::Esc => return self.skip_setup(),
+                KeyCode::Up | KeyCode::Left => {
+                    self.setup_move(-1);
+                    return Intent::Draw;
+                }
+                KeyCode::Down | KeyCode::Right => {
+                    self.setup_move(1);
+                    return Intent::Draw;
+                }
+                KeyCode::Enter if key.kind == KeyEventKind::Press => return self.setup_next(),
+                KeyCode::Char('1'..='6' | 'q' | 'Q') | KeyCode::Tab | KeyCode::BackTab => {}
+                _ => return Intent::Ignore,
+            }
+        }
+        if self.page == Page::Settings {
+            match key.code {
+                KeyCode::Left | KeyCode::BackTab => return self.step_settings(-1),
+                KeyCode::Right | KeyCode::Tab => return self.step_settings(1),
+                KeyCode::Up if self.settings_tab == SettingsTab::Providers => {
+                    self.move_upstream(-1);
+                    return Intent::Draw;
+                }
+                KeyCode::Down if self.settings_tab == SettingsTab::Providers => {
+                    self.move_upstream(1);
+                    return Intent::Draw;
+                }
+                KeyCode::Up if self.settings_tab == SettingsTab::Groups => {
+                    self.move_group(-1);
+                    return Intent::Draw;
+                }
+                KeyCode::Down if self.settings_tab == SettingsTab::Groups => {
+                    self.move_group(1);
+                    return Intent::Draw;
+                }
+                KeyCode::Char(c)
+                    if key.kind == KeyEventKind::Press
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    let c = c.to_ascii_lowercase();
+                    match (self.settings_tab, c) {
+                        (_, 'w') | (SettingsTab::Providers, 'n') => return self.open_setup(),
+                        (SettingsTab::Providers, 'u') => return self.upstream_form(),
+                        (SettingsTab::Providers, 's') => return self.upstream_running(true),
+                        (SettingsTab::Providers, 'x') => return self.upstream_running(false),
+                        (SettingsTab::Groups, 'n') => return self.group_command(GroupCommand::New),
+                        (SettingsTab::Groups, 'e') => {
+                            return self.group_command(GroupCommand::Edit);
+                        }
+                        (SettingsTab::Groups, 'p') => {
+                            return self.group_command(GroupCommand::Pause);
+                        }
+                        (SettingsTab::Groups, 'r') => {
+                            return self.group_command(GroupCommand::Rollback);
+                        }
+                        (SettingsTab::Groups, 'd') => {
+                            return self.group_command(GroupCommand::Remove);
+                        }
+                        (_, '1'..='6' | 'q' | '?') => {}
+                        _ => return Intent::Ignore,
+                    }
+                }
+                KeyCode::Enter
+                | KeyCode::Char(' ')
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown => return Intent::Ignore,
+                _ => {}
+            }
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
             self.dialog = Some(Dialog::Palette {
                 query: Field::new("Command", "", 64),
@@ -971,7 +1237,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q' | 'Q') => return Intent::Quit,
-            KeyCode::Char('1'..='5') => {
+            KeyCode::Char('1'..='6') => {
                 if let KeyCode::Char(c) = key.code {
                     return self.select_page(PAGES[(c as u8 - b'1') as usize].0);
                 }
@@ -1049,7 +1315,15 @@ impl App {
         Intent::Ignore
     }
     fn scroll(&mut self, step: isize) {
-        if self.page == Page::Logs {
+        if self.page == Page::Setup {
+            self.setup_move(step);
+        } else if self.page == Page::Settings {
+            match self.settings_tab {
+                SettingsTab::Groups => self.move_group(step),
+                SettingsTab::Providers => self.move_upstream(step),
+                _ => {}
+            }
+        } else if self.page == Page::Logs {
             self.log_scroll = self
                 .log_scroll
                 .saturating_add_signed(-step)
@@ -1094,6 +1368,36 @@ impl App {
                     }
                     Intent::Draw
                 }
+                Some(Tap::SetupProvider(index)) => {
+                    if let Some(setup) = &mut self.setup
+                        && matches!(setup.step, SetupStep::Provider)
+                        && index < PROVIDER_OPTIONS.len()
+                    {
+                        setup.provider = index;
+                    }
+                    Intent::Draw
+                }
+                Some(Tap::SetupProfile(index)) => {
+                    if let Some(Setup {
+                        step: SetupStep::Start { rows, selected },
+                        ..
+                    }) = &mut self.setup
+                        && index < rows.len()
+                    {
+                        *selected = index;
+                    }
+                    Intent::Draw
+                }
+                Some(Tap::SetupNext) => self.setup_next(),
+                Some(Tap::SetupSkip) => self.skip_setup(),
+                Some(Tap::SettingsTab(tab)) => self.select_settings(tab),
+                Some(Tap::GroupSelect(name)) => {
+                    self.group_focus = Some(name);
+                    Intent::Draw
+                }
+                Some(Tap::GroupCommand(command)) => self.group_command(command),
+                Some(Tap::ImportUpstream) => self.upstream_form(),
+                Some(Tap::UpstreamRunning(running)) => self.upstream_running(running),
                 None => Intent::Ignore,
             },
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -1161,9 +1465,36 @@ impl App {
             {
                 return false;
             }
+            Work::Groups
+                if self.demo || self.groups_running || self.connection != Connection::Live =>
+            {
+                return false;
+            }
+            Work::Providers
+                if self.demo || self.providers_running || self.connection != Connection::Live =>
+            {
+                return false;
+            }
+            Work::Groups => self.groups_running = true,
+            Work::Providers => self.providers_running = true,
+            Work::SetupStatus | Work::SetupDismiss
+                if self.demo || self.connection != Connection::Live =>
+            {
+                return false;
+            }
+            Work::SetupDismiss if self.setup_dismiss_running => return false,
+            Work::SetupStatus => {}
+            Work::SetupDismiss => self.setup_dismiss_running = true,
             Work::Refresh => self.refresh_running = true,
             Work::Logs(_) => self.logs_running = true,
             Work::Apply(op) => {
+                if op
+                    .setup_session()
+                    .is_some_and(|session| !self.setup_current(session))
+                {
+                    self.notice(Tone::Warn, "Setup selection closed. No change was sent.");
+                    return true;
+                }
                 if !self.may_control() {
                     return true;
                 }
@@ -1218,12 +1549,49 @@ impl App {
                 match next {
                     Ok((rows, uptime)) => {
                         self.connection = Connection::Live;
+                        let first_run = !self.initial_catalog_seen
+                            && rows.is_empty()
+                            && self.page == Page::Fleet
+                            && self.dialog.is_none()
+                            && self.setup_counter == 0;
+                        self.initial_catalog_seen = true;
                         let changed = before != self.connection
                             || self.rows != rows
                             || uptime.map(|s| s / 60) != self.uptime_secs.map(|s| s / 60);
+                        let invalidate_probe = self.setup.as_ref().is_some_and(|setup| {
+                            if let SetupStep::Ready { row, checked_at } = &setup.step {
+                                checked_at.elapsed() > crate::group_policy::MAX_HEALTH_AGE
+                                    || !rows.iter().any(|instance| {
+                                        instance.id == row.id
+                                            && instance.desired_running
+                                            && instance.process == "running"
+                                            && instance.tunnel == "up"
+                                            && instance.internet == "reachable"
+                                    })
+                            } else {
+                                false
+                            }
+                        });
+                        if invalidate_probe
+                            && let Some(setup) = &mut self.setup
+                            && let SetupStep::Ready { row, .. } = &setup.step
+                        {
+                            setup.step = SetupStep::Probe(row.clone());
+                            if matches!(self.dialog, Some(Dialog::Endpoint(_))) {
+                                self.dialog = None;
+                            }
+                            self.notice(
+                                Tone::Warn,
+                                "Current proxy health is no longer verified. Test again.",
+                            );
+                        }
                         self.set_rows(rows);
                         self.uptime_secs = uptime;
-                        changed
+                        self.check_setup_status |= first_run;
+                        if before != self.connection && self.page == Page::Settings {
+                            self.refresh_settings = true;
+                        }
+                        changed || first_run || invalidate_probe
                     }
                     Err(_) => {
                         self.connection = if self.pending.is_some() {
@@ -1267,10 +1635,103 @@ impl App {
                 self.logs.insert(id, list);
                 true
             }
+            Work::SetupStatus => {
+                let show_setup = result
+                    .ok()
+                    .filter(|reply| reply.ok)
+                    .and_then(|reply| reply.data["dismissed"].as_bool())
+                    == Some(false);
+                if show_setup
+                    && self.connection == Connection::Live
+                    && self.rows.is_empty()
+                    && self.page == Page::Fleet
+                    && self.dialog.is_none()
+                    && self.setup_counter == 0
+                {
+                    self.open_setup();
+                    true
+                } else {
+                    false
+                }
+            }
+            Work::SetupDismiss => {
+                self.setup_dismiss_running = false;
+                if self.page != Page::Fleet || self.setup.is_some() || self.pending.is_some() {
+                    return false;
+                }
+                let saved = result
+                    .ok()
+                    .filter(|reply| reply.ok)
+                    .and_then(|reply| reply.data["dismissed"].as_bool())
+                    == Some(true);
+                self.notice(
+                    if saved { Tone::Muted } else { Tone::Warn },
+                    if saved {
+                        "Setup preference saved. W reopens the wizard."
+                    } else {
+                        "Setup closed for this session; preference was not saved."
+                    },
+                );
+                true
+            }
+            Work::Groups => {
+                self.groups_running = false;
+                let next = result
+                    .ok()
+                    .filter(|reply| reply.ok)
+                    .and_then(|reply| decode_groups(reply.data).ok());
+                let unavailable = next.is_none();
+                let changed = self.groups != next || self.groups_unavailable != unavailable;
+                self.groups_unavailable = unavailable;
+                if let Some(list) = &next
+                    && !list
+                        .iter()
+                        .any(|row| Some(&row.config.policy.group) == self.group_focus.as_ref())
+                {
+                    self.group_focus = list.first().map(|row| row.config.policy.group.clone());
+                }
+                self.groups = next;
+                changed
+                    || (self.page == Page::Settings
+                        && self.settings_tab == SettingsTab::Groups
+                        && self.groups.as_ref().is_some_and(|groups| {
+                            groups.iter().any(|row| {
+                                matches!(row.next_rotation, Some(NextRotation::Interval { .. }))
+                            })
+                        }))
+            }
+            Work::Providers => {
+                self.providers_running = false;
+                let next = result
+                    .ok()
+                    .filter(|reply| reply.ok)
+                    .and_then(|reply| decode_providers(&reply.data).ok());
+                let unavailable = next.is_none();
+                let changed = self.providers != next || self.providers_unavailable != unavailable;
+                self.providers_unavailable = unavailable;
+                if let Some(summary) = &next
+                    && !summary
+                        .upstreams
+                        .iter()
+                        .any(|r| Some(&r.id) == self.upstream_focus.as_ref())
+                {
+                    self.upstream_focus = summary.upstreams.first().map(|row| row.id.clone());
+                }
+                self.providers = next;
+                changed
+            }
             Work::Apply(op) => {
                 self.pending = None;
                 self.refresh_after_job = !matches!(op, Operation::Preview(_));
-                if let Operation::Lifecycle(verb, ids) = &op {
+                self.refresh_settings |= matches!(
+                    op,
+                    Operation::GroupSave(_)
+                        | Operation::GroupRollback(_)
+                        | Operation::GroupRemove(_)
+                        | Operation::UpstreamImport(_)
+                        | Operation::UpstreamRunning { .. }
+                );
+                if let Some((verb, ids)) = op.lifecycle() {
                     for id in ids {
                         self.last_control.insert(
                             id.clone(),
@@ -1296,6 +1757,14 @@ impl App {
                     }
                 };
                 if let Operation::Preview(import) = &op {
+                    if import
+                        .setup
+                        .as_ref()
+                        .is_some_and(|setup| !self.setup_current(setup.session))
+                    {
+                        // Discard departed wizard replies, not the completed user actions.
+                        return true;
+                    }
                     if reply.ok {
                         let preview = (|| {
                             let mut data = reply.data;
@@ -1337,7 +1806,34 @@ impl App {
                     }
                     return true;
                 }
-                if let Operation::Lifecycle(verb, ids) = &op {
+                if let Operation::Import(import, _) = &op
+                    && let Some(entered) = &import.setup
+                    && self.setup_current(entered.session)
+                {
+                    let rows = reply.ok.then(|| decode_rows(reply.data).ok()).flatten();
+                    if let Some(rows) = rows.filter(|rows| {
+                        !rows.is_empty()
+                            && rows.iter().all(|r| {
+                                r.group == import.group
+                                    && !r.desired_running
+                                    && r.process == "stopped"
+                            })
+                    }) && let Some(setup) = &mut self.setup
+                    {
+                        setup.step = SetupStep::Start { rows, selected: 0 };
+                        self.notice(
+                            Tone::Accent,
+                            "Imported and stopped. Choose one instance for an explicit start.",
+                        );
+                    } else {
+                        self.notice(
+                            Tone::Warn,
+                            "Import result not confirmed. Check Fleet before importing again.",
+                        );
+                    }
+                    return true;
+                }
+                if let Some((verb, ids)) = op.lifecycle() {
                     let mut ok = 0;
                     let mut bad: Vec<String> = vec![];
                     let mut seen = BTreeSet::new();
@@ -1362,7 +1858,7 @@ impl App {
                                         tone: Tone::Good,
                                     },
                                 );
-                                if *verb == Lifecycle::Test
+                                if verb == Lifecycle::Test
                                     && let Some(current) = self.rows.iter_mut().find(|r| r.id == id)
                                     && let Some(data) = row.get("data")
                                 {
@@ -1381,6 +1877,14 @@ impl App {
                                     }
                                     current.handshake_age_secs =
                                         data.get("handshake_age_secs").and_then(Value::as_u64);
+                                    current.exit_ip = data
+                                        .get("exit_ip")
+                                        .and_then(Value::as_str)
+                                        .and_then(|s| s.parse().ok());
+                                    current.latency_ms = data
+                                        .get("latency_ms")
+                                        .and_then(Value::as_f64)
+                                        .filter(|n| n.is_finite() && *n >= 0.0);
                                 }
                             } else {
                                 bad.push(clean(id, MAX_LABEL));
@@ -1401,7 +1905,7 @@ impl App {
                     if reply.ok && ok == ids.len() {
                         self.notice(
                             Tone::Good,
-                            if *verb == Lifecycle::Test {
+                            if verb == Lifecycle::Test {
                                 format!("Health checked for {ok}; tunnel is not proof of Internet.")
                             } else {
                                 format!("{} acknowledged for {ok}/{}.", verb.name(), ids.len())
@@ -1426,8 +1930,49 @@ impl App {
                             response_error(&reply.data, "Daemon rejected the action."),
                         );
                     }
+                    if let Operation::SetupLifecycle { verb, session, id } = &op {
+                        self.setup_finished(*verb, id, *session, &reply);
+                    }
                 } else if reply.ok {
-                    self.notice(Tone::Good, format!("{} acknowledged.", op.name()));
+                    match op {
+                        Operation::GroupRollback(_) => {
+                            if reply.data.get("reason").and_then(Value::as_str) == Some("rollback")
+                                && reply
+                                    .data
+                                    .get("selected")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| !id.is_empty())
+                            {
+                                self.notice(Tone::Good, "Previous verified member restored.");
+                            } else {
+                                self.notice(
+                                    Tone::Warn,
+                                    "Rollback did not select a verified previous member.",
+                                );
+                            }
+                        }
+                        Operation::UpstreamImport(_) => self.notice(
+                            Tone::Good,
+                            "Upstream tested and saved. Enable it explicitly in Providers.",
+                        ),
+                        Operation::UpstreamRunning { running, .. } => {
+                            if reply.data.get("desired_running").and_then(Value::as_bool)
+                                == Some(running)
+                            {
+                                self.notice(Tone::Good, if running {
+                                    "Upstream enabled in desired state; eligibility requires a fresh probe."
+                                } else {
+                                    "Upstream disabled in desired state."
+                                });
+                            } else {
+                                self.notice(
+                                    Tone::Warn,
+                                    "Upstream desired state not confirmed; refreshing.",
+                                );
+                            }
+                        }
+                        _ => self.notice(Tone::Good, format!("{} acknowledged.", op.name())),
+                    }
                 } else if matches!(op, Operation::Import(..)) {
                     self.notice(
                         Tone::Bad,
@@ -1436,7 +1981,12 @@ impl App {
                 } else {
                     self.notice(
                         Tone::Bad,
-                        response_error(&reply.data, "Daemon rejected the action."),
+                        if matches!(op, Operation::UpstreamImport(_)) {
+                            "Upstream was not saved. Check the private draft and configured probe."
+                                .into()
+                        } else {
+                            response_error(&reply.data, "Daemon rejected the action.")
+                        },
                     );
                 }
                 true
@@ -1452,7 +2002,22 @@ impl App {
                 "Sample catalog loaded in memory",
                 "Health and metrics have not been measured"
             ]}}])),
-            Work::Apply(Operation::Lifecycle(action, ids)) => {
+            Work::Groups
+            | Work::Providers
+            | Work::SetupStatus
+            | Work::SetupDismiss
+            | Work::Apply(
+                Operation::UpstreamImport(_)
+                | Operation::UpstreamRunning { .. }
+                | Operation::GroupSave(_)
+                | Operation::GroupRollback(_)
+                | Operation::GroupRemove(_),
+            ) => Reply {
+                ok: false,
+                data: json!({"error":"No live settings in demo"}),
+            },
+            Work::Apply(op @ (Operation::Lifecycle(..) | Operation::SetupLifecycle { .. })) => {
+                let (action, ids) = op.lifecycle().expect("matched lifecycle");
                 let mut data = vec![];
                 for id in ids {
                     if let Some(r) = self.rows.iter_mut().find(|r| &r.id == id) {
@@ -1498,7 +2063,7 @@ impl App {
                     false,
                 );
                 row.name = format!("demo-import-{n:02}");
-                let data = json!([{"id":row.id,"name":row.name,"group":row.group,"socks_port":row.socks_port,"http_port":row.http_port}]);
+                let data = json!([{"id":row.id,"name":row.name,"group":row.group,"socks_port":row.socks_port,"http_port":row.http_port,"process":row.process,"desired_running":row.desired_running}]);
                 if matches!(work, Work::Apply(Operation::Import(..))) {
                     self.focus = Some(row.id.clone());
                     self.rows.push(row);
@@ -1758,7 +2323,8 @@ pub async fn run(state_dir: PathBuf, demo: bool) -> Result<()> {
                     event=>{
                         // If a confirmation was drawn at an old size, an Enter/click
                         // received before SIGWINCH is handled must not apply it.
-                        if app.dialog.is_some() && matches!(event,Event::Key(KeyEvent{code:KeyCode::Enter,..})
+                        if (app.dialog.is_some() || matches!(app.page, Page::Settings | Page::Setup))
+                            && matches!(event,Event::Key(KeyEvent{code:KeyCode::Enter,..})
                             |Event::Mouse(MouseEvent{kind:MouseEventKind::Down(MouseButton::Left),..})){
                             let (width,height)=terminal::size()?;
                             let resized=bounded_viewport(width,height);
@@ -1783,9 +2349,21 @@ pub async fn run(state_dir: PathBuf, demo: bool) -> Result<()> {
             }
             _=tick.tick(),if !demo=>{
                 dirty|=app.accept(&mut jobs,&state_dir,Work::Refresh);
+                if app.page==Page::Settings && app.settings_tab==SettingsTab::Groups {
+                    dirty|=app.accept(&mut jobs,&state_dir,Work::Groups);
+                }
                 if matches!(app.page,Page::Logs|Page::Fleet|Page::Detail) && let Some(row)=app.active(){
                     let id=row.id.clone();dirty|=app.accept(&mut jobs,&state_dir,Work::Logs(id));
                 }
+            }
+        }
+        if std::mem::take(&mut app.check_setup_status) {
+            dirty |= app.accept(&mut jobs, &state_dir, Work::SetupStatus);
+        }
+        if app.refresh_settings {
+            app.refresh_settings = false;
+            if let Some(work) = app.settings_work() {
+                dirty |= app.accept(&mut jobs, &state_dir, work);
             }
         }
         if app.refresh_after_job {
@@ -1819,8 +2397,12 @@ fn route_input(app: &mut App, hits: &Hits, event: Event) -> Intent {
             Event::Key(KeyEvent {
                 code: KeyCode::Esc, ..
             }) => {
-                app.dialog = None;
-                Intent::Draw
+                if app.dialog.is_none() && app.page == Page::Setup {
+                    app.skip_setup()
+                } else {
+                    app.dialog = None;
+                    Intent::Draw
+                }
             }
             _ => Intent::Ignore,
         };
@@ -1830,6 +2412,17 @@ fn route_input(app: &mut App, hits: &Hits, event: Event) -> Intent {
             if app.dialog.is_some()
                 && key.code == KeyCode::Enter
                 && !hits.items.iter().any(|(_, tap)| matches!(tap, Tap::Submit)) =>
+        {
+            Intent::Ignore
+        }
+        Event::Key(key)
+            if app.dialog.is_none()
+                && app.page == Page::Setup
+                && key.code == KeyCode::Enter
+                && !hits
+                    .items
+                    .iter()
+                    .any(|(_, tap)| matches!(tap, Tap::SetupNext)) =>
         {
             Intent::Ignore
         }
@@ -2588,7 +3181,8 @@ fn help(f: &mut Frame, area: Rect, theme: Theme) {
     let inside = pad(block.inner(area), 1, 0);
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(vec![
-        kv("1–5 / Tab","Fleet, detail, logs, health, help",theme,Tone::Normal),
+        kv("1–6 / Tab","Fleet, detail, logs, health, help, settings",theme,Tone::Normal),
+        kv("W","First-run setup (skip and reopen anytime)",theme,Tone::Normal),
         kv("↑ ↓ / j k","Move focus; wheel scrolls visible list",theme,Tone::Normal),
         kv("Enter","Open detail / confirm dialog",theme,Tone::Normal),
         kv("Space / A","Check one / toggle all visible. Esc clears checks.",theme,Tone::Normal),
@@ -2615,9 +3209,17 @@ fn modal(f: &mut Frame, area: Rect, app: &App, theme: Theme, hits: &mut Hits) {
     hits.scroll = Rect::default();
     let (title, w, h) = match dialog {
         Dialog::Form(Form {
-            kind: FormKind::Import,
+            kind: FormKind::Import(_),
             ..
         }) => ("IMPORT DIRECTORY", 68, 12),
+        Dialog::Form(Form {
+            kind: FormKind::Group(_),
+            ..
+        }) => ("GROUP ROUTE SETTINGS", 78, 22),
+        Dialog::Form(Form {
+            kind: FormKind::Upstream,
+            ..
+        }) => ("IMPORT PRIVATE UPSTREAM DRAFT", 72, 9),
         Dialog::Form(Form {
             kind: FormKind::Filter,
             ..
@@ -2641,20 +3243,15 @@ fn modal(f: &mut Frame, area: Rect, app: &App, theme: Theme, hits: &mut Hits) {
     }
     let body = area_part(inside, 0, 0, inside.width, inside.height.saturating_sub(2));
     let buttons = area_part(inside, 0, inside.height.saturating_sub(1), inside.width, 1);
-    if matches!(
-        dialog,
-        Dialog::Form(Form {
-            kind: FormKind::Edit(_),
-            ..
-        })
-    ) && body.height < 9
+    if let Dialog::Form(form) = dialog
+        && body.height < 1 + 2 * form.fields.len() as u16
     {
         line(
             f,
             body,
             0,
             Line::from(label(
-                "Resize to edit all metadata fields.",
+                "Resize to edit all form fields.",
                 theme.tint(Tone::Warn),
             )),
         );
@@ -2669,12 +3266,24 @@ fn modal(f: &mut Frame, area: Rect, app: &App, theme: Theme, hits: &mut Hits) {
     }
     let (submit, cancel) = match dialog {
         Dialog::Form(form) => {
-            let preview = matches!(form.kind, FormKind::Import);
+            let preview = matches!(form.kind, FormKind::Import(_));
+            let input_valid = match &form.kind {
+                FormKind::Group(_) => parse_group_form(form),
+                _ => Err(""),
+            };
             let intro = match &form.kind {
-                FormKind::Import if app.demo => {
+                FormKind::Import(_) if app.demo => {
                     "Demo uses synthetic rows; no local files are read."
                 }
-                FormKind::Import => "Preview validates .conf profiles and port assignments first.",
+                FormKind::Import(_) => {
+                    "Preview validates .conf profiles and port assignments first."
+                }
+                FormKind::Upstream => "Enter a private draft file path, not credentials.",
+                FormKind::Group(_) => input_valid
+                    .as_ref()
+                    .err()
+                    .copied()
+                    .unwrap_or("Valid form. The daemon still checks ports and eligibility."),
                 FormKind::Filter => "Search name, group, country, status, or tags.",
                 FormKind::Edit(_) => {
                     "Update metadata only. Keys and engine settings stay unchanged."
@@ -2715,11 +3324,17 @@ fn modal(f: &mut Frame, area: Rect, app: &App, theme: Theme, hits: &mut Hits) {
                 hits.put(area_part(body, 0, y, body.width, 2), Tap::Field(i));
             }
             (
-                Some(if preview {
-                    "Enter Preview"
+                if matches!(form.kind, FormKind::Group(_)) && input_valid.is_err() {
+                    None
                 } else {
-                    "Enter Apply"
-                }),
+                    Some(if preview {
+                        "Enter Preview"
+                    } else if matches!(form.kind, FormKind::Upstream) {
+                        "Enter Test + import"
+                    } else {
+                        "Enter Apply"
+                    })
+                },
                 "Esc Cancel",
             )
         }
@@ -2903,17 +3518,18 @@ fn draw(f: &mut Frame, app: &mut App) -> Hits {
     hits.interactive = true;
     let area = pad(area, 1, 0);
     let compact = area.height < 19;
+    let dashboard_chrome = !compact && !matches!(app.page, Page::Settings | Page::Setup);
     let rows = Layout::vertical([
         Constraint::Length(3),
-        Constraint::Length(if compact { 0 } else { 3 }),
+        Constraint::Length(if dashboard_chrome { 3 } else { 0 }),
         Constraint::Length(2),
-        Constraint::Length(if compact { 0 } else { 2 }),
+        Constraint::Length(if dashboard_chrome { 2 } else { 0 }),
         Constraint::Min(2),
         Constraint::Length(2),
     ])
     .split(area);
     header(f, rows[0], app, theme);
-    if !compact {
+    if dashboard_chrome {
         cards(f, rows[1], app, theme);
     }
     let tabs = PAGES
@@ -2921,7 +3537,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Hits {
         .map(|(p, name)| (*name, Tap::Page(*p), app.page == *p))
         .collect::<Vec<_>>();
     bar(f, rows[2], &tabs, theme, &mut hits);
-    if !compact {
+    if dashboard_chrome {
         bar(
             f,
             rows[3],
@@ -2951,6 +3567,8 @@ fn draw(f: &mut Frame, app: &mut App) -> Hits {
         Page::Health => details(f, rows[4], app, theme, true),
         Page::Logs => logs(f, rows[4], app, theme, &mut hits),
         Page::Help => help(f, rows[4], theme),
+        Page::Settings => settings_page(f, rows[4], app, theme, &mut hits),
+        Page::Setup => setup_page(f, rows[4], app, theme, &mut hits),
     }
     let footer = rows[5];
     line(
@@ -2958,10 +3576,13 @@ fn draw(f: &mut Frame, app: &mut App) -> Hits {
         footer,
         0,
         Line::from(label(
-            if area.width >= 76 {
-                "↑↓ Move  Space Check  Enter Detail  L Logs  Ctrl+P Commands  Q Detach"
-            } else {
-                "↑↓ Move  Space Check  Ctrl+P Actions  Q Detach"
+            match app.page {
+                Page::Settings => "←→ / Tab Settings  W Setup  Esc Fleet  Q Detach",
+                Page::Setup => "↑↓ Select  Enter Next  Esc Skip  Q Detach",
+                _ if area.width >= 76 => {
+                    "↑↓ Move  Space Check  W Setup  L Logs  Ctrl+P Commands  Q Detach"
+                }
+                _ => "↑↓ Move  Space Check  Ctrl+P Actions  Q Detach",
             },
             theme.tint(Tone::Muted),
         )),
@@ -2978,7 +3599,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Hits {
             text: if app.demo {
                 "Synthetic fixture · no daemon or network".into()
             } else if app.connection == Connection::Live {
-                "Private Unix socket · — means not measured".into()
+                "Private daemon IPC · — means not measured".into()
             } else {
                 "Daemon runs separately. Cached rows, if any, are read-only.".into()
             },
@@ -3215,6 +3836,7 @@ mod tests {
         let import = Import {
             path: "/synthetic-only".into(),
             group: "lab".into(),
+            setup: None,
         };
         let rows = json!([{"id":"demo-fresh","name":"Demo","group":"lab","socks_port":20000,"http_port":20001}]);
         assert!(app.completed(
@@ -3284,5 +3906,249 @@ mod tests {
         assert_eq!(display_state(&rows[1].internet), "probe failed");
         assert_eq!(rows[2].status().0, "TUNNEL UP");
         assert_eq!(display_state(&rows.pop().unwrap().internet), "unknown");
+    }
+    fn reply(data: Value) -> Result<Reply> {
+        Ok(Reply { ok: true, data })
+    }
+
+    #[test]
+    fn first_live_empty_catalog_opens_setup_once_and_skip_does_not_mutate() {
+        let mut app = App::new(false, false);
+        assert!(app.completed(Work::Refresh, Err(anyhow!("offline"))));
+        assert_eq!(app.page, Page::Fleet);
+        assert!(app.completed(Work::Refresh, reply(json!([]))));
+        assert!(std::mem::take(&mut app.check_setup_status));
+        assert_eq!(app.page, Page::Fleet);
+        assert!(app.completed(Work::SetupStatus, reply(json!({"dismissed": false}))));
+        assert_eq!(app.page, Page::Setup);
+        let dismiss = intent_work(app.key(key(KeyCode::Esc)));
+        assert!(matches!(dismiss.request(), Request::SetupDismiss));
+        assert_eq!(app.page, Page::Fleet);
+        assert!(app.rows.is_empty() && app.pending.is_none());
+        app.completed(dismiss, reply(json!({"dismissed": true})));
+        assert!(
+            app.notice
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("preference saved")
+        );
+        let _ = app.completed(Work::Refresh, reply(json!([])));
+        assert_eq!(app.page, Page::Fleet);
+        assert!(matches!(app.key(key(KeyCode::Char('w'))), Intent::Draw));
+        assert_eq!(app.page, Page::Setup);
+
+        let mut reopened = App::new(false, false);
+        reopened.completed(Work::Refresh, reply(json!([])));
+        reopened.completed(Work::SetupStatus, reply(json!({"dismissed": true})));
+        assert_eq!(reopened.page, Page::Fleet);
+        reopened.key(key(KeyCode::Char('w')));
+        assert_eq!(reopened.page, Page::Setup);
+    }
+
+    fn intent_work(intent: Intent) -> Work {
+        let Intent::Work(work) = intent else {
+            panic!("expected a scoped daemon request");
+        };
+        work
+    }
+
+    #[test]
+    fn wizard_binds_provider_and_token_then_starts_and_probes_one_exact_id() {
+        let mut app = App::new(false, true);
+        app.connection = Connection::Live;
+        app.checked.insert("previously-checked".into());
+        app.open_setup();
+        app.key(key(KeyCode::Down)); // Mullvad
+        assert!(matches!(app.key(key(KeyCode::Enter)), Intent::Draw));
+        assert!(matches!(app.key(key(KeyCode::Enter)), Intent::Draw));
+        app.fill("synthetic-only");
+        let preview = intent_work(app.key(key(KeyCode::Enter)));
+        assert!(matches!(
+            preview.request(),
+            Request::PreviewProviderImport {
+                provider: ProviderLabel::Mullvad,
+                ..
+            }
+        ));
+        let rows = json!([
+            {"id":"fresh-a","name":"A","group":"default","socks_port":20000,"http_port":20001,"process":"stopped","desired_running":false},
+            {"id":"fresh-b","name":"B","group":"default","socks_port":20003,"http_port":20004,"process":"stopped","desired_running":false}
+        ]);
+        app.completed(preview, reply(json!({"token":123,"rows":rows.clone()})));
+        assert!(app.rows.is_empty()); // preview hasn't imported or started a row
+        let import = intent_work(app.key(key(KeyCode::Enter)));
+        assert!(matches!(
+            import.request(),
+            Request::ImportProviderConfirmed {
+                provider: ProviderLabel::Mullvad,
+                token: 123,
+                ..
+            }
+        ));
+        app.completed(import, reply(rows));
+        assert!(matches!(
+            app.setup.as_ref().unwrap().step,
+            SetupStep::Start { .. }
+        ));
+        app.key(key(KeyCode::Down));
+        let start = intent_work(app.key(key(KeyCode::Enter)));
+        assert!(matches!(start.request(), Request::Start(Selector::Id(id)) if id == "fresh-b"));
+        let running = json!([{"id":"fresh-b","ok":true,"data":{"process":"running"}}]);
+        app.completed(start, reply(running));
+        let test = intent_work(app.key(key(KeyCode::Enter)));
+        assert!(matches!(test.request(), Request::Test(Selector::Id(id)) if id == "fresh-b"));
+        let reachable = json!({"process":"running","tunnel":"up","internet":"reachable","exit_ip":"192.0.2.12","latency_ms":10.0});
+        for failure in [
+            json!([{"id":"fresh-a","ok":true,"data":reachable.clone()}]),
+            json!([{"id":"fresh-b","ok":true,"data":{"process":"running","tunnel":"up","internet":"unknown"}}]),
+            json!([{"id":"fresh-b","ok":true,"data":{"process":"running","tunnel":"up","internet":"reachable","exit_ip":"garbage","latency_ms":10.0}}]),
+            json!([{"id":"fresh-b","ok":true,"data":reachable.clone()}, {"id":"fresh-b","ok":true,"data":reachable.clone()}]),
+        ] {
+            app.completed(test.clone(), reply(failure));
+            assert!(matches!(
+                app.setup.as_ref().unwrap().step,
+                SetupStep::Probe(_)
+            ));
+            assert!(app.dialog.is_none());
+        }
+        app.completed(
+            test,
+            reply(json!([{"id":"fresh-b","ok":true,"data":reachable}])),
+        );
+        assert!(matches!(
+            app.setup.as_ref().unwrap().step,
+            SetupStep::Ready { .. }
+        ));
+        app.key(key(KeyCode::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Endpoint(row)) if row.id == "fresh-b"));
+        assert!(app.checked.contains("previously-checked"));
+        // External Stop/removal invalidates the wizard's cached reachability.
+        app.completed(Work::Refresh, reply(json!([])));
+        assert!(matches!(
+            app.setup.as_ref().unwrap().step,
+            SetupStep::Probe(_)
+        ));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn skipped_wizard_drops_its_delayed_preview_without_opening_over_another_screen() {
+        let mut app = App::new(false, true);
+        app.connection = Connection::Live;
+        app.open_setup();
+        app.key(key(KeyCode::Enter));
+        app.key(key(KeyCode::Enter));
+        app.fill("synthetic-only");
+        let preview = intent_work(app.key(key(KeyCode::Enter)));
+        app.skip_setup();
+        app.open_setup();
+        let rows = json!([{"id":"fresh","name":"Fresh","group":"default","socks_port":20000,"http_port":20001}]);
+        app.completed(preview, reply(json!({"token":55,"rows":rows})));
+        assert!(app.dialog.is_none());
+        assert!(matches!(
+            app.setup.as_ref().unwrap().step,
+            SetupStep::Provider
+        ));
+    }
+
+    #[test]
+    fn settings_switch_with_keyboard_and_mouse_without_exposing_upstream_data() {
+        let mut app = App::new(false, false);
+        app.connection = Connection::Live;
+        app.key(key(KeyCode::Char('6')));
+        app.key(key(KeyCode::Tab));
+        app.completed(
+            Work::Providers,
+            reply(json!({
+                "wireguard_labels":{"test":"mullvad"},
+                "upstreams":[
+                    {"id":"proxy-test", "group":"lab", "protocol":"socks5", "desired_running":false,
+                     "host":"DO-NOT-SHOW-HOST", "credentialed":true, "password":"SECRET-CANARY"}
+                ]
+            })),
+        );
+        let (screen, hits) = paint(&mut app, 80, 24);
+        assert!(screen.contains("SETTINGS") && screen.contains("WireGuard profiles"));
+        assert!(screen.contains("proxy-test") && screen.contains("disabled (desired)"));
+        assert!(!screen.contains("SECRET-CANARY") && !screen.contains("DO-NOT-SHOW-HOST"));
+        let action = hits
+            .items
+            .iter()
+            .find(|(_, tap)| matches!(tap, Tap::UpstreamRunning(true)))
+            .unwrap()
+            .0;
+        let work = intent_work(app.mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: action.x,
+                row: action.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &hits,
+        ));
+        assert!(
+            matches!(work.request(), Request::UpstreamSetRunning {id, running:true} if id=="proxy-test")
+        );
+        app.connection = Connection::Offline;
+        assert!(matches!(app.key(key(KeyCode::Char('s'))), Intent::Draw));
+        assert!(app.notice.as_ref().unwrap().text.contains("No change"));
+        for (w, h) in [(80, 24), (120, 32), (160, 45)] {
+            app.select_settings(SettingsTab::Health);
+            let (screen, hits) = paint(&mut app, w, h);
+            assert!(
+                screen.contains("Health & Safety") && screen.contains("Manual Stop is durable")
+            );
+            assert!(
+                hits.items
+                    .iter()
+                    .any(|(_, tap)| matches!(tap, Tap::SettingsTab(SettingsTab::Advanced)))
+            );
+        }
+    }
+
+    #[test]
+    fn group_editor_defaults_block_and_rejects_invalid_schedule_or_changing_existing_ports() {
+        let mut app = App::new(false, true);
+        app.connection = Connection::Live;
+        app.select_settings(SettingsTab::Groups);
+        app.completed(Work::Groups, reply(json!([])));
+        assert!(matches!(app.key(key(KeyCode::Char('n'))), Intent::Draw));
+        let Some(Dialog::Form(form)) = app.dialog.as_mut() else {
+            panic!("group form missing");
+        };
+        let defaults = parse_group_form(form).unwrap();
+        assert_eq!(defaults.policy.mode, Mode::Manual);
+        assert!(!defaults.policy.allow_failover);
+        form.fields[4] = Field::new("Mode", "daily:25:00", 32);
+        let (screen, hits) = paint(&mut app, 80, 24);
+        assert!(screen.contains("Use daily:HH:MM"));
+        assert!(!hits.items.iter().any(|(_, tap)| matches!(tap, Tap::Submit)));
+        assert!(matches!(
+            route_input(&mut app, &hits, Event::Key(key(KeyCode::Enter))),
+            Intent::Ignore
+        ));
+        let Some(Dialog::Form(form)) = app.dialog.as_mut() else {
+            panic!("form dismissed");
+        };
+        form.fields[4] = Field::new("Mode", "daily:08:15", 32);
+        let work = intent_work(app.key(key(KeyCode::Enter)));
+        assert!(
+            matches!(work.request(), Request::GroupSet {policy,socks_port:22000,http_port:22001}
+            if policy.mode==Mode::Scheduled {schedule:Schedule::Daily {minute:495}})
+        );
+        app.completed(
+            Work::Groups,
+            reply(json!([{
+                "policy":defaults.policy, "socks_port":22000,"http_port":22001,
+                "listener_active":true,"reason":"no_selection","next_rotation":null,"selected":null
+            }])),
+        );
+        app.key(key(KeyCode::Char('e')));
+        let Some(Dialog::Form(form)) = app.dialog.as_mut() else {
+            panic!("edit form missing");
+        };
+        form.fields[2] = Field::new("SOCKS port", "22012", 5);
+        assert!(parse_group_form(form).unwrap_err().contains("fixed"));
     }
 }

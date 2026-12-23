@@ -1,10 +1,13 @@
 mod daemon;
 mod engine;
 mod event_log;
+mod group_policy;
 #[cfg(windows)]
 mod platform_fs;
 mod probe;
+mod process_pin;
 mod registry;
+mod relay;
 mod tui;
 #[cfg(windows)]
 mod windows_runtime;
@@ -112,6 +115,16 @@ enum Command {
         demo: bool,
     },
     List,
+    /// Manage explicit provider labels and custom verified upstreams.
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    /// Manage stable group proxy endpoints and rotation.
+    Group {
+        #[command(subcommand)]
+        command: GroupCommand,
+    },
     Start(Target),
     Stop(Target),
     Restart(Target),
@@ -123,6 +136,169 @@ enum Command {
     Shutdown,
     /// Report build/engine contract without starting a tunnel.
     Doctor,
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProviderArg {
+    Surfshark,
+    Mullvad,
+    Proton,
+    Custom,
+}
+impl From<ProviderArg> for registry::providers::ProviderLabel {
+    fn from(p: ProviderArg) -> Self {
+        match p {
+            ProviderArg::Surfshark => Self::Surfshark,
+            ProviderArg::Mullvad => Self::Mullvad,
+            ProviderArg::Proton => Self::Proton,
+            ProviderArg::Custom => Self::Custom,
+        }
+    }
+}
+#[derive(Subcommand)]
+enum ProviderCommand {
+    List,
+    /// Set or repair the display label on existing WireGuard IDs.
+    Label {
+        provider: ProviderArg,
+        #[arg(required = true)]
+        ids: Vec<String>,
+    },
+    Preview {
+        provider: ProviderArg,
+        dir: PathBuf,
+        #[arg(long, default_value = "default")]
+        group: String,
+    },
+    Import {
+        provider: ProviderArg,
+        dir: PathBuf,
+        #[arg(long, default_value = "default")]
+        group: String,
+        #[arg(long)]
+        token: u64,
+    },
+    /// Test through the configured HTTPS probe; only then save the private file.
+    UpstreamImport {
+        path: PathBuf,
+    },
+    UpstreamStart {
+        id: String,
+    },
+    UpstreamStop {
+        id: String,
+    },
+}
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum GroupMode {
+    Manual,
+    Schedule,
+    HealthyFailover,
+}
+#[derive(Subcommand)]
+enum GroupCommand {
+    List,
+    /// Create/update stable localhost endpoints. Ports cannot change in place.
+    Set {
+        group: String,
+        #[arg(long)]
+        socks_port: u16,
+        #[arg(long)]
+        http_port: u16,
+        #[arg(long)]
+        preferred: Option<String>,
+        #[arg(long, value_enum, default_value = "manual")]
+        mode: GroupMode,
+        #[arg(long, conflicts_with = "daily")]
+        interval_secs: Option<u64>,
+        #[arg(long, conflicts_with = "interval_secs")]
+        daily: Option<String>,
+        #[arg(long)]
+        allow_failover: bool,
+        #[arg(long)]
+        paused: bool,
+    },
+    Rollback {
+        group: String,
+    },
+    Remove {
+        group: String,
+        #[arg(long, required = true)]
+        yes: bool,
+    },
+}
+fn daily_minute(text: &str) -> Result<u16> {
+    let (hour, minute) = text
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("daily time must be HH:MM"))?;
+    if hour.len() != 2
+        || minute.len() != 2
+        || !hour
+            .bytes()
+            .chain(minute.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        bail!("daily time must be HH:MM")
+    }
+    let (hour, minute): (u16, u16) = (hour.parse()?, minute.parse()?);
+    if hour >= 24 || minute >= 60 {
+        bail!("invalid daily time")
+    }
+    Ok(hour * 60 + minute)
+}
+impl GroupCommand {
+    fn request(self) -> Result<Request> {
+        use crate::group_policy::{GroupPolicy, Mode, Schedule};
+        Ok(match self {
+            Self::List => Request::GroupList,
+            Self::Rollback { group } => Request::GroupRollback { group },
+            Self::Remove { group, yes } => {
+                if !yes {
+                    bail!("remove requires --yes")
+                }
+                Request::GroupRemove { group }
+            }
+            Self::Set {
+                group,
+                socks_port,
+                http_port,
+                preferred,
+                mode,
+                interval_secs,
+                daily,
+                allow_failover,
+                paused,
+            } => {
+                let mode = match (mode, interval_secs, daily) {
+                    (GroupMode::Manual, None, None) => Mode::Manual,
+                    (GroupMode::HealthyFailover, None, None) => Mode::HealthyFailover,
+                    (GroupMode::Schedule, Some(seconds), None) => Mode::Scheduled {
+                        schedule: Schedule::Interval { seconds },
+                    },
+                    (GroupMode::Schedule, None, Some(time)) => Mode::Scheduled {
+                        schedule: Schedule::Daily {
+                            minute: daily_minute(&time)?,
+                        },
+                    },
+                    _ => bail!(
+                        "schedule requires exactly one interval or daily time; other modes do not accept a schedule"
+                    ),
+                };
+                let policy = GroupPolicy {
+                    group,
+                    preferred,
+                    mode,
+                    allow_failover,
+                    paused,
+                };
+                policy.validate()?;
+                Request::GroupSet {
+                    policy,
+                    socks_port,
+                    http_port,
+                }
+            }
+        })
+    }
 }
 #[derive(Args)]
 #[group(required = true, multiple = false)]
@@ -270,6 +446,43 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Status => Request::Ping,
         Command::Shutdown => Request::Shutdown,
         Command::List => Request::List,
+        Command::Group { command } => command.request()?,
+        Command::Provider { command } => match command {
+            ProviderCommand::List => Request::ProviderList,
+            ProviderCommand::Label { provider, ids } => Request::ProviderLabel {
+                provider: provider.into(),
+                ids,
+            },
+            ProviderCommand::Preview {
+                provider,
+                dir,
+                group,
+            } => Request::PreviewProviderImport {
+                provider: provider.into(),
+                path: std::path::absolute(dir)?,
+                group,
+            },
+            ProviderCommand::Import {
+                provider,
+                dir,
+                group,
+                token,
+            } => Request::ImportProviderConfirmed {
+                provider: provider.into(),
+                path: std::path::absolute(dir)?,
+                group,
+                token,
+            },
+            ProviderCommand::UpstreamImport { path } => Request::UpstreamImport {
+                path: std::path::absolute(path)?,
+            },
+            ProviderCommand::UpstreamStart { id } => {
+                Request::UpstreamSetRunning { id, running: true }
+            }
+            ProviderCommand::UpstreamStop { id } => {
+                Request::UpstreamSetRunning { id, running: false }
+            }
+        },
         Command::Start(t) => Request::Start(t.selector()?),
         Command::Stop(t) => Request::Stop(t.selector()?),
         Command::Restart(t) => Request::Restart(t.selector()?),

@@ -26,7 +26,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$managerVersion = 'trendproxy 0.1.0'
+$managerVersion = 'trendproxy 0.2.0'
+# Existing verified activation records use the same schema and digest identity.
+# Accept exact legacy versions only for Doctor/recovery, never a fresh install.
+$managerVersions = @('trendproxy 0.1.0', $managerVersion)
 $engineVersions = @('wgproxyrs 0.3.0', 'wgproxyrs 0.3.0+trendproxy.metrics.1')
 $markerName = '.trendproxy-install-v1'
 $markerText = "TrendProxy managed Windows installation v1"
@@ -278,9 +281,11 @@ function Get-ReleaseId([string]$ManagerDigest, [string]$EngineDigest) {
     } finally { $sha.Dispose() }
 }
 function Assert-ReleaseRecord($Record) {
-    if ($Record.managerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $Record.engineSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+    if ($Record.id -isnot [string] -or $Record.managerSha256 -isnot [string] -or $Record.engineSha256 -isnot [string] -or
+        $Record.managerVersion -isnot [string] -or $Record.engineVersion -isnot [string] -or
+        $Record.managerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $Record.engineSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         $Record.id -cne (Get-ReleaseId $Record.managerSha256 $Record.engineSha256) -or
-        $Record.managerVersion -cne $managerVersion -or $engineVersions -cnotcontains $Record.engineVersion) {
+        $managerVersions -cnotcontains $Record.managerVersion -or $engineVersions -cnotcontains $Record.engineVersion) {
         throw 'Invalid installed release identifier or version.'
     }
 }
@@ -330,11 +335,12 @@ function New-Receipt([string]$Status, $Release, $Pair, [bool]$Changed) {
     $mp = $null
     $ep = $null
     $ev = $null
-    if ($null -ne $Release) { $id = $Release.id; $ev = $Release.engineVersion }
+    $mv = $managerVersion
+    if ($null -ne $Release) { $id = $Release.id; $ev = $Release.engineVersion; $mv = $Release.managerVersion }
     if ($null -ne $Pair) { $mp = $Pair.managerExe; $ep = $Pair.engineExe }
     [ordered]@{
         status = $Status; platform = 'windows-x64'; changed = $Changed; releaseId = $id
-        managerVersion = $managerVersion; engineVersion = $ev; supportedEngineVersions = $engineVersions
+        managerVersion = $mv; engineVersion = $ev; supportedEngineVersions = $engineVersions
         installRoot = $root; launcher = $launcher; managerExe = $mp; engineExe = $ep
         pathModified = $false; serviceStarted = $false; nativeRuntimeVerified = $false
         releaseCachePreserved = $true; runtimeDataPreserved = $true
