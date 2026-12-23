@@ -1944,8 +1944,24 @@ pub async fn serve(state: &Path, engine: Engine, egress_probe: Option<Probe>) ->
             }
         }
     };
+    #[cfg(unix)]
     drop(listener);
-    drain_daemon(&state, daemon_lock, manager, jobs, clients).await?;
+    #[cfg(windows)]
+    let closing = listener.close();
+    // On Windows, Rust drop can precede the final IOCP completion. Retain
+    // ownership while all admitted streams drain and the pipe name vanishes.
+    #[cfg(windows)]
+    let pipe_lock = Arc::clone(&daemon_lock);
+    let cleanup = drain_daemon(&state, daemon_lock, manager, jobs, clients).await;
+    #[cfg(windows)]
+    {
+        let teardown = closing.wait().await;
+        drop(pipe_lock);
+        cleanup?;
+        teardown?;
+    }
+    #[cfg(unix)]
+    cleanup?;
     outcome
 }
 

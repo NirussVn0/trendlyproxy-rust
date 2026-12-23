@@ -10,7 +10,7 @@ use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_PIPE_BUSY},
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, SECURITY_IDENTIFICATION,
     },
@@ -20,6 +20,7 @@ use windows_sys::Win32::{
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         },
+        Pipes::WaitNamedPipeW,
         Threading::GetCurrentProcess,
     },
 };
@@ -49,6 +50,16 @@ fn pipe_name(state: &Path) -> Result<String> {
     }
     Ok(format!(r"\\.\pipe\TrendProxy-{hash:016x}"))
 }
+// main prints the outer error only. Keep stage and code in that message,
+// without printing the pipe name, state path, SID, or arbitrary error chain.
+fn pipe_error(stage: &str, error: std::io::Error) -> anyhow::Error {
+    let detail = match error.raw_os_error() {
+        Some(code) => format!("Win32 {code}"),
+        None => format!("{:?}", error.kind()),
+    };
+    anyhow::Error::new(error).context(format!("{stage} ({detail})"))
+}
+
 fn new_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let mut attributes = private_security_attributes(false)?;
     let mut options = ServerOptions::new();
@@ -61,8 +72,18 @@ fn new_pipe(name: &str, first: bool) -> Result<NamedPipeServer> {
     let server = unsafe {
         options.create_with_security_attributes_raw(name, attributes.as_mut_ptr().cast())
     }
-    .context("cannot bind owner-only control pipe")?;
-    verify_private_pipe(server.as_raw_handle())?;
+    .map_err(|error| {
+        pipe_error(
+            if first {
+                "cannot bind first owner-only control pipe (occupied name or OS refusal)"
+            } else {
+                "cannot create next owner-only control pipe instance"
+            },
+            error,
+        )
+    })?;
+    verify_private_pipe(server.as_raw_handle())
+        .map_err(|error| pipe_error("control pipe owner/DACL validation failed", error))?;
     Ok(server)
 }
 pub type Stream = NamedPipeServer;
@@ -70,6 +91,52 @@ pub struct LocalListener {
     name: String,
     next: NamedPipeServer,
 }
+/// A listener that has been closed by its owner, but whose underlying OS
+/// name may still exist while Tokio/Mio finishes overlapped I/O.
+pub struct PipeTeardown {
+    name: String,
+}
+
+impl PipeTeardown {
+    pub async fn wait(self) -> Result<()> {
+        self.wait_for(Duration::from_secs(3)).await
+    }
+
+    async fn wait_for(self, limit: Duration) -> Result<()> {
+        let name: Vec<u16> = self.name.encode_utf16().chain(Some(0)).collect();
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            // SAFETY: NUL-terminated immutable UTF-16 name, no handle opened.
+            // An explicit 1ms timeout avoids the server's default wait time.
+            let available = unsafe { WaitNamedPipeW(name.as_ptr(), 1) } != 0;
+            let observed = if available {
+                "available"
+            } else {
+                let error = std::io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => return Ok(()),
+                    Some(code) if code == ERROR_SEM_TIMEOUT as i32 => "timeout (Win32 121)",
+                    Some(code) if code == ERROR_PIPE_BUSY as i32 => "busy (Win32 231)",
+                    _ => {
+                        return Err(pipe_error(
+                            "cannot confirm owner control pipe teardown",
+                            error,
+                        ));
+                    }
+                }
+            };
+            // A successful wait or busy/timeout means the previously owned
+            // name still exists, not that creation is safe. Never open it or
+            // retry CreateNamedPipe with ambiguous ACCESS_DENIED.
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "owner control pipe still exists after bounded teardown: {observed}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 pub fn acquire_daemon_lock(state: &Path) -> Result<File> {
     let lock = open_private_lock(&state.join("daemon.lock"), true)?;
     lock.try_lock().context("another daemon owns state")?;
@@ -80,6 +147,13 @@ impl LocalListener {
         let name = pipe_name(state)?;
         let next = new_pipe(&name, true)?;
         Ok(Self { name, next })
+    }
+    /// Stop admitting clients immediately. The returned barrier must be
+    /// awaited after admitted streams drain, before the owner lock is released.
+    pub fn close(self) -> PipeTeardown {
+        let Self { name, next } = self;
+        drop(next);
+        PipeTeardown { name }
     }
     pub async fn accept(&mut self) -> Result<Option<Stream>> {
         self.next
@@ -234,7 +308,16 @@ mod tests {
         let owner = acquire_daemon_lock(&state).unwrap();
         assert!(acquire_daemon_lock(&state).is_err());
         let mut listener = LocalListener::bind(&state).unwrap();
-        assert!(LocalListener::bind(&state).is_err());
+        let duplicate = LocalListener::bind(&state)
+            .err()
+            .expect("duplicate first bind must fail");
+        assert_eq!(
+            duplicate
+                .downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32),
+            "{duplicate:#}"
+        );
         let client_state = state.clone();
         let client = tokio::spawn(async move {
             let mut stream = connect(&client_state).await.unwrap();
@@ -250,7 +333,7 @@ mod tests {
             .unwrap();
         // Stop accepting while the admitted stream drains. The Windows
         // ownership file still fences a successor, independently of IPC.
-        drop(listener);
+        let closing = listener.close();
         assert!(acquire_daemon_lock(&state).is_err());
         let mut got = [0; 5];
         stream.read_exact(&mut got).await.unwrap();
@@ -261,8 +344,79 @@ mod tests {
             .unwrap()
             .unwrap();
         drop(stream);
+        closing
+            .wait()
+            .await
+            .unwrap_or_else(|error| panic!("owned pipe teardown: {error:#}"));
+        assert!(acquire_daemon_lock(&state).is_err());
         drop(owner);
         let _successor = acquire_daemon_lock(&state).unwrap();
-        assert!(LocalListener::bind(&state).is_ok());
+        LocalListener::bind(&state).unwrap_or_else(|error| panic!("successor bind: {error:#}"));
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_accept_restarts_under_owner_fence() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _registry = crate::registry::Registry::open(&state).unwrap();
+        for _ in 0..20 {
+            let owner = acquire_daemon_lock(&state).unwrap();
+            let mut listener = LocalListener::bind(&state)
+                .unwrap_or_else(|error| panic!("restart bind: {error:#}"));
+            // Poll connect to leave a real overlapped accept pending, then cancel it.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                    .await
+                    .is_err()
+            );
+            listener.close().wait().await.unwrap();
+            assert!(acquire_daemon_lock(&state).is_err());
+            drop(owner);
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_name_is_not_reclaimed_or_admitted_as_successor() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let _registry = crate::registry::Registry::open(&state).unwrap();
+        let _owner = acquire_daemon_lock(&state).unwrap();
+        let listener = LocalListener::bind(&state).unwrap();
+        let name = listener.name.clone();
+        // Negative control: simulate a surviving handle or squatter with the
+        // exact name. Even a correct owner ACL cannot grant first-instance status.
+        let retained = new_pipe(&name, false).unwrap();
+        let start = tokio::time::Instant::now();
+        let error = listener
+            .close()
+            .wait_for(Duration::from_millis(70))
+            .await
+            .expect_err("held instance must block teardown");
+        assert!(
+            error
+                .to_string()
+                .starts_with("owner control pipe still exists after bounded teardown:"),
+            "{error:#}"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(70));
+        let err = LocalListener::bind(&state)
+            .err()
+            .expect("stale pipe must not be reclaimed");
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error),
+            Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32),
+            "{err:#}"
+        );
+        assert!(acquire_daemon_lock(&state).is_err());
+        drop(retained);
+        PipeTeardown { name }.wait().await.unwrap();
+        LocalListener::bind(&state)
+            .unwrap_or_else(|error| panic!("bind after genuine close: {error:#}"));
     }
 }

@@ -201,7 +201,10 @@ fn detached_roundtrip(f: &Fixture) {
         panic!("detached daemon identity did not match private IPC");
     }
     let owned = DaemonHandle(handle);
-    assert_eq!(f.list().len(), 3);
+    let rows = f.list();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(row(&rows, "alpha")["desired_running"], false);
+    assert_eq!(row(&rows, "alpha")["process"], "stopped");
     f.run(&["shutdown"]);
     assert_eq!(
         unsafe { WaitForSingleObject(owned.0, 20000) },
@@ -217,6 +220,15 @@ fn native_windows_three_engine_ipc_and_job_cleanup() {
     assert_eq!(doctor["engine_compatible"], true);
     let metrics = doctor["engine_version"] == "wgproxyrs 0.3.0+trendproxy.metrics.1";
     let mut daemon = f.daemon();
+    // A real competing daemon process must not acquire the private owner lock
+    // or replace the existing IPC endpoint, including on Windows.
+    let original_pid = f.run(&["status"])["data"]["pid"].clone();
+    let mut competitor = Owned::spawn(&mut f.command(&["daemon"]));
+    assert!(
+        !competitor.wait(Duration::from_secs(5)),
+        "concurrent daemon was admitted"
+    );
+    assert_eq!(f.run(&["status"])["data"]["pid"], original_pid);
     assert!(
         f.run(&["import", f.inputs.to_str().unwrap(), "--group", "lab"])["ok"]
             .as_bool()
