@@ -124,6 +124,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
           cargo test --locked
           if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
+      - name: Regression test Windows build application resolution
+        shell: pwsh
+        run: .\scripts\test-windows-build-tools.ps1
       - name: Build Windows x64 verified artifact pair
         shell: pwsh
         run: |
