@@ -1,7 +1,7 @@
 name: Native x64 verification
 on:
   push:
-    branches: [main]
+    branches: [main, 'tick/trendproxy-v0.1-wrapper-ci']
   pull_request:
 permissions:
   contents: read
