@@ -1,0 +1,2 @@
+# The verified engine overlay hash is over canonical LF bytes.
+packaging/engine-metrics.patch text eol=lf

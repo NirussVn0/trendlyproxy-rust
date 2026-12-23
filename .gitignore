@@ -1,0 +1,11 @@
+/target/
+*.conf
+*.key
+*.pem
+*.log
+*.db
+*.db-*
+/state/
+/data/
+
+/dist/

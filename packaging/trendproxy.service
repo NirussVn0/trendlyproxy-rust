@@ -1,0 +1,17 @@
+[Unit]
+Description=TrendProxy local proxy manager
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/trendproxy" --state-dir "%h/.local/state/trendproxy" --engine "%h/.local/lib/trendproxy/current/wgproxyrs" daemon
+UMask=0077
+NoNewPrivileges=true
+KillMode=control-group
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=default.target
