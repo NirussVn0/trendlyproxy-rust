@@ -67,12 +67,14 @@ try {
     Assert-That (($chosen -is [string]) -and $chosen -eq $a) 'Resolver did not return one first PATH file.'
     $actual = @(Invoke-BuildApplication $chosen @('literal with spaces') 'fixture invocation failed')
     Assert-That ($actual.Count -eq 2 -and $actual[0] -eq 'first' -and $actual[1] -eq 'literal with spaces') 'Unexpected executable or altered argument boundaries.'
-    Expect-Rejection { Invoke-BuildApplication $chosen @('fail') 'fixture failure' } 'fixture failure (exit 23)'
     Expect-Rejection { Resolve-BuildApplication ('missing-' + [Guid]::NewGuid().ToString('N') + '.exe') } 'Required build application not found:'
     $env:PATH = "$second$separator$first$separator$oldPath"
     $chosen = Resolve-BuildApplication $name
     $actual = @(Invoke-BuildApplication $chosen @('reverse selection') 'fixture invocation failed')
     Assert-That ($chosen -eq $b -and $actual.Count -eq 2 -and $actual[0] -eq 'second') 'PATH order not respected.'
+    # Keep a real expected nonzero native exit last in the cross-platform
+    # checks; the Windows build preflight below also rejects native exit 23.
+    Expect-Rejection { Invoke-BuildApplication $chosen @('fail') 'fixture failure' } 'fixture failure (exit 23)'
     Write-Output 'PASS: duplicate executable PATH selection, spaces, argument boundaries, reversed order, missing command, native nonzero exit.'
     if ($nativeWindows) {
         # Exercise the real build entry point with isolated copies of both
@@ -97,3 +99,8 @@ try {
     $env:CARGO_TARGET_DIR = $oldTarget
     if ([IO.Directory]::Exists($temp)) { Remove-Item -LiteralPath $temp -Recurse -Force }
 }
+# The last intentionally rejected native process may leave LASTEXITCODE=23.
+# Only report success after every assertion and the finally cleanup completed.
+# A terminating assertion, unexpected exception, or cleanup error never reaches here.
+Assert-That (-not (Test-Path -LiteralPath $temp)) 'Fixture cleanup incomplete.'
+exit 0
