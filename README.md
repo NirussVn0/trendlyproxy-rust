@@ -102,4 +102,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Native IPC and actual-engine fixtures are explicit opt-in checks. See [architecture](docs/ARCHITECTURE.md), [acceptance gates](docs/PLAN.md), [current work](docs/TASK.md), [benchmark protocol](docs/BENCHMARK.md), [journal](docs/NHAT_KY.md) and [AGENTS.md](AGENTS.md).
+Native IPC and actual-engine fixtures are explicit opt-in checks. See [architecture](docs/ARCHITECTURE.md), [benchmark protocol and limits](docs/BENCHMARK.md), [operations](docs/OPERATIONS.md) and [AGENTS.md](AGENTS.md).

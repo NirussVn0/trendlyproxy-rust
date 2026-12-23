@@ -9,3 +9,9 @@
 /data/
 
 /dist/
+
+# Private project coordination; never publish
+PLAN.md
+TASK.md
+NHAT_KY.md
+NHẬT_KÝ.md
