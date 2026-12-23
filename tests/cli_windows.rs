@@ -217,7 +217,11 @@ fn detached_roundtrip(f: &Fixture) {
 fn native_windows_three_engine_ipc_and_job_cleanup() {
     let f = Fixture::new();
     let doctor = f.run(&["doctor"]);
-    assert_eq!(doctor["engine_compatible"], true);
+    assert_eq!(
+        doctor["engine_compatible"], true,
+        "engine doctor: version={}, path_category={}, error={}",
+        doctor["engine_version"], doctor["engine_path_category"], doctor["engine_error"]
+    );
     let metrics = doctor["engine_version"] == "wgproxyrs 0.3.0+trendproxy.metrics.1";
     let mut daemon = f.daemon();
     // A real competing daemon process must not acquire the private owner lock

@@ -101,6 +101,14 @@ try {
     Assert-That (-not $doctor.nativeRuntimeVerified) 'PE/version checks are not native runtime acceptance.'
     $acl = Get-Acl -LiteralPath $root
     Assert-That $acl.AreAccessRulesProtected 'Managed installer root ACL must be protected.'
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $expectedOwner = $identity.User.Value } finally { $identity.Dispose() }
+    foreach ($node in @($root, (Join-Path $root 'releases'), (Join-Path $root 'install.lock'),
+        (Join-Path $root 'activation.json'), (Join-Path $root '.trendproxy-install-v1'), $loader,
+        (Split-Path -Parent $first.engineExe), $first.managerExe, $first.engineExe)) {
+        $owner = (Get-Acl -LiteralPath $node).GetOwner([Security.Principal.SecurityIdentifier]).Value
+        Assert-That ($owner -eq $expectedOwner) 'Managed installer object owner must equal TokenUser.'
+    }
 
     $again = Install-Fixture $a
     Assert-That ($first.releaseId -eq $again.releaseId) 'Reinstall created a different release.'

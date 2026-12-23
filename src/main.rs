@@ -15,6 +15,43 @@ use daemon::{Request, Selector};
 use engine::Engine;
 use std::{path::PathBuf, process::ExitCode};
 
+// Doctor is safe to share: emit only fixed diagnostic categories, never the
+// configured path, SID, child output, or arbitrary anyhow error text.
+fn engine_diagnostic(stage: &str, error: &anyhow::Error) -> serde_json::Value {
+    let categories: Vec<&str> = error.chain().filter_map(|cause| {
+        let message = cause.to_string();
+        Some(match message.as_str() {
+            "engine path is not trusted" => "ancestor_trust",
+            "engine executable is mutable or unsafe" => "source_trust",
+            "Windows path ancestor is not owned by a trusted principal" => "ancestor_owner",
+            "Windows source file is not owned by a trusted principal" => "source_owner",
+            "Windows path is mutable by an untrusted principal" => "untrusted_write_acl",
+            "Windows object has no verifiable owner or DACL" => "missing_owner_or_acl",
+            "Windows private state requires a fixed local NTFS volume" | "Windows private state requires NTFS with persistent ACLs" => "volume_not_supported",
+            "Windows reparse paths are not supported" | "wgproxyrs must be regular non-reparse executable" => "reparse_or_type",
+            "expected a regular singly-linked file or directory" => "link_or_type",
+            "Windows path is not a safe local disk path" | "unsafe Windows path component" | "UNC and device paths are not supported" => "unsafe_path",
+            "cannot inspect engine leaf" | "cannot inspect the configured wgproxyrs executable" => "inspect_executable",
+            "cannot resolve the configured wgproxyrs executable" | "wgproxyrs not found on PATH; specify an absolute executable path" | "PATH is unavailable; specify an absolute wgproxyrs path" => "resolve_executable",
+            "wgproxyrs must be executable, non-setid and not writable by group or others" => "unsafe_permissions",
+            "could not run wgproxyrs --version" => "version_spawn",
+            "could not read wgproxyrs version" | "missing version pipe" => "version_read",
+            "could not wait for wgproxyrs version" => "version_wait",
+            "engine version response exceeds bound" => "version_oversize",
+            "incompatible engine; expected wgproxyrs 0.3.0 or wgproxyrs 0.3.0+trendproxy.metrics.1" => "version_mismatch",
+            "wgproxyrs --version failed" => "version_nonzero",
+            "wgproxyrs --version timed out" => "version_timeout",
+            _ => return None,
+        })
+    }).collect();
+    let os_error = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+    });
+    serde_json::json!({"stage":stage,"reason":categories.last().copied().unwrap_or("unclassified"),"categories":categories,"os_error":os_error})
+}
+
 #[derive(Parser)]
 #[command(version, about = "Manage local WireGuard-backed proxy instances")]
 struct Cli {
@@ -175,14 +212,24 @@ async fn run(cli: Cli) -> Result<bool> {
             return Ok(true);
         }
         Command::Doctor => {
-            let flavor = match Engine::new(engine) {
-                Ok(engine) => engine.verify_version().await.ok(),
-                Err(_) => None,
+            let engine_path_category = if engine.is_absolute() {
+                "absolute"
+            } else if engine.file_name() == Some(engine.as_os_str()) {
+                "path_search"
+            } else {
+                "relative"
+            };
+            let (flavor, engine_error) = match Engine::new(engine) {
+                Ok(engine) => match engine.verify_version().await {
+                    Ok(flavor) => (Some(flavor), None),
+                    Err(error) => (None, Some(engine_diagnostic("version_probe", &error))),
+                },
+                Err(error) => (None, Some(engine_diagnostic("path_validation", &error))),
             };
             let engine_compatible = flavor.is_some();
             println!(
                 "{}",
-                serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"ipc_backend":if cfg!(windows){"owner_named_pipe"}else{"private_unix_socket"},"engine_required":"wgproxyrs 0.3.0","engine_compatible":engine_compatible,"engine_version":flavor.map(|f|f.version()),"localhost_tcp_bind":std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).is_ok(),"native_tunnel_verified":false})
+                serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"ipc_backend":if cfg!(windows){"owner_named_pipe"}else{"private_unix_socket"},"engine_required":"wgproxyrs 0.3.0","engine_compatible":engine_compatible,"engine_version":flavor.map(|f|f.version()),"engine_path_category":engine_path_category,"engine_error":engine_error,"localhost_tcp_bind":std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).is_ok(),"native_tunnel_verified":false})
             );
             return Ok(true);
         }

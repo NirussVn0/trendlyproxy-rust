@@ -309,21 +309,37 @@ fn doctor_is_offline_and_does_not_claim_a_native_tunnel() {
     assert_eq!(json["os"], std::env::consts::OS);
     assert_eq!(json["engine_required"], "wgproxyrs 0.3.0");
     assert_eq!(json["engine_compatible"], true);
+    assert!(json["engine_error"].is_null());
+    assert_eq!(json["engine_path_category"], "absolute");
     assert_eq!(json["native_tunnel_verified"], false);
 
     fs::write(
         &fixture.engine,
-        b"#!/bin/sh\nprintf '%s\\n' 'wgproxyrs 9.9.9'\n",
+        b"#!/bin/sh\nprintf '%s\\n' 'TRENDPROXY_FIXTURE_ONLY_SECRET_CANARY'\n",
     )
     .unwrap();
     let wrong_engine = fixture.run(&["doctor"]);
     assert!(wrong_engine.status.success());
-    assert_eq!(wrong_engine.json()["engine_compatible"], false);
+    let wrong = wrong_engine.json();
+    assert_eq!(wrong["engine_compatible"], false);
+    assert_eq!(wrong["engine_error"]["stage"], "version_probe");
+    assert_eq!(wrong["engine_error"]["reason"], "version_mismatch");
+    fs::write(
+        &fixture.engine,
+        b"#!/bin/sh\nprintf '%s\\n' 'wgproxyrs 0.3.0'\nexit 23\n",
+    )
+    .unwrap();
+    let failed = fixture.run(&["doctor"]).json();
+    assert_eq!(failed["engine_compatible"], false);
+    assert_eq!(failed["engine_error"]["reason"], "version_nonzero");
 
     fs::remove_file(&fixture.engine).unwrap();
     let missing_engine = fixture.run(&["doctor"]);
     assert!(missing_engine.status.success());
-    assert_eq!(missing_engine.json()["engine_compatible"], false);
+    let missing = missing_engine.json();
+    assert_eq!(missing["engine_compatible"], false);
+    assert_eq!(missing["engine_error"]["stage"], "path_validation");
+    assert_eq!(missing["engine_error"]["reason"], "resolve_executable");
     assert!(!fixture.state.exists(), "doctor changed state");
 }
 

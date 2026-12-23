@@ -130,6 +130,9 @@ function Assert-Acl([string]$Path, [switch]$Private, [switch]$ProtectedRoot) {
 }
 function Set-PrivateDirectoryAcl([string]$Path) {
     $acl = [Security.AccessControl.DirectorySecurity]::new()
+    # A token's default owner can differ from TokenUser. Set the owner of
+    # this freshly created staging root explicitly, never repair an existing root.
+    $acl.SetOwner($userSid)
     $acl.SetAccessRuleProtection($true, $false)
     $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
     foreach ($sid in @($userSid, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
@@ -142,6 +145,17 @@ function Set-PrivateDirectoryAcl([string]$Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
     Assert-Acl $Path -Private -ProtectedRoot
 }
+# Ownership (unlike inheritable ACEs) does not flow from a private directory.
+# Apply only to nodes this invocation just created in its already private tree.
+# Preserve the inherited DACL and verify it; never fix a pre-existing object.
+function Confirm-NewPrivateOwner([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $userSid.Value) {
+        $acl.SetOwner($userSid)
+        Set-Acl -LiteralPath $Path -AclObject $acl
+    }
+    Assert-Acl $Path -Private
+}
 function Write-AtomicText([string]$Path, [string]$Text, [switch]$Replace) {
     $directory = [IO.Path]::GetDirectoryName($Path)
     $staged = Join-Path $directory ('.write-' + [Guid]::NewGuid().ToString('N'))
@@ -152,6 +166,7 @@ function Write-AtomicText([string]$Path, [string]$Text, [switch]$Replace) {
             $file.Write($bytes, 0, $bytes.Length)
             $file.Flush($true)
         } finally { $file.Dispose() }
+        Confirm-NewPrivateOwner $staged
         if (Assert-Node $Path $false -AllowMissing) {
             if (-not $Replace) { throw "Refusing to overwrite existing file: $Path" }
             Assert-Acl $Path -Private
@@ -222,6 +237,7 @@ function Copy-StagedArtifact([string]$Source, [string]$Destination) {
             $outputStream.Flush($true)
         } finally { $outputStream.Dispose() }
     } finally { $inputStream.Dispose() }
+    Confirm-NewPrivateOwner $Destination
 }
 function Get-PinnedVersion([string]$Executable, [string[]]$Expected) {
     $settings = [Diagnostics.ProcessStartInfo]::new()
@@ -332,7 +348,9 @@ function Initialize-ManagedRoot {
         [IO.Directory]::CreateDirectory($newRoot) | Out-Null
         Set-PrivateDirectoryAcl $newRoot
         Write-AtomicText (Join-Path $newRoot $markerName) $markerText
-        [IO.Directory]::CreateDirectory((Join-Path $newRoot 'releases')) | Out-Null
+        $newReleases = Join-Path $newRoot 'releases'
+        [IO.Directory]::CreateDirectory($newReleases) | Out-Null
+        Confirm-NewPrivateOwner $newReleases
         try { [IO.Directory]::Move($newRoot, $root) } catch {
             if (-not (Assert-Node $root $true -AllowMissing)) { throw }
         }
@@ -416,8 +434,15 @@ if ($Mode -eq 'Doctor') {
 $lock = $null
 try {
     try {
-        if (Assert-Node $lockPath $false -AllowMissing) { Assert-Acl $lockPath -Private }
-        $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+        if (-not (Assert-Node $lockPath $false -AllowMissing)) {
+            # CreateNew (never overwrite a competing creator). No state change
+            # occurs until the actual exclusive lock is acquired below.
+            $fresh = [IO.File]::Open($lockPath, 'CreateNew', 'ReadWrite', 'None')
+            $fresh.Dispose()
+            Confirm-NewPrivateOwner $lockPath
+        }
+        Assert-Acl $lockPath -Private
+        $lock = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
     } catch { throw 'Cannot take private installer lock; another operation may be running.' }
     $state = Read-Activation
     $managedLauncher = Test-ManagedLauncher
@@ -462,7 +487,7 @@ try {
     $staged = Join-Path $releases ('.stage-' + [Guid]::NewGuid().ToString('N'))
     try {
         [IO.Directory]::CreateDirectory($staged) | Out-Null
-        Assert-Acl $staged -Private
+        Confirm-NewPrivateOwner $staged
         $stagedManager = Join-Path $staged 'trendproxy.exe'
         $stagedEngine = Join-Path $staged 'wgproxyrs.exe'
         Copy-StagedArtifact $sourceManager $stagedManager
