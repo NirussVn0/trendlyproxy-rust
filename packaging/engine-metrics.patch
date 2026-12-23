@@ -1,0 +1,341 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 58e6961..76e70dd 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -748,7 +748,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+ [[package]]
+ name = "wgproxyrs"
+-version = "0.3.0"
++version = "0.3.0+trendproxy.metrics.1"
+ dependencies = [
+  "base64 0.23.1",
+  "boringtun",
+diff --git a/Cargo.toml b/Cargo.toml
+index 64393d6..3951f6b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -13,7 +13,7 @@
+ edition = "2024"
+ rust-version = "1.85"
+ name = "wgproxyrs"
+-version = "0.3.0"
++version = "0.3.0+trendproxy.metrics.1"
+ build = false
+ autolib = false
+ autobins = false
+diff --git a/Cargo.toml.orig b/Cargo.toml.orig
+index 979985f..30987cf 100644
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -1,6 +1,6 @@
+ [package]
+ name = "wgproxyrs"
+-version = "0.3.0"
++version = "0.3.0+trendproxy.metrics.1"
+ edition = "2024"
+ rust-version = "1.85"
+ license = "MIT"
+diff --git a/src/info.rs b/src/info.rs
+index d00e819..ac13912 100644
+--- a/src/info.rs
++++ b/src/info.rs
+@@ -65,8 +65,12 @@ pub fn render_status_json(status: &TunnelStatus) -> String {
+             age_json(peer.handshake_age),
+         ));
+     }
++    let traffic = status.traffic.map_or_else(
++        || "null".to_owned(),
++        |(tx, rx)| format!(r#"{{"kind":"inner_ip","tx_bytes":{tx},"rx_bytes":{rx}}}"#),
++    );
+     format!(
+-        "{{\"status\":\"{}\",\"handshake_age_secs\":{},\"endpoint\":\"{}\",\"per_peer\":[{}]}}",
++        "{{\"status\":\"{}\",\"handshake_age_secs\":{},\"endpoint\":\"{}\",\"per_peer\":[{}],\"traffic\":{traffic}}}",
+         if status.up { "up" } else { "down" },
+         age_json(status.handshake_age),
+         json_escape(endpoint),
+@@ -137,6 +141,7 @@ mod tests {
+
+     fn status(up: bool) -> TunnelStatus {
+         TunnelStatus {
++            traffic: None,
+             up,
+             handshake_age: if up {
+                 Some(Duration::from_secs(7))
+diff --git a/src/stack.rs b/src/stack.rs
+index b600002..f171726 100644
+--- a/src/stack.rs
++++ b/src/stack.rs
+@@ -85,6 +85,9 @@ pub struct TunnelStatus {
+     pub up: bool,
+     pub handshake_age: Option<Duration>,
+     pub peers: Vec<PeerStatus>,
++    /// Inner-IP bytes sent and received since this engine started (all peers).
++    /// None before the first sample or when the total is not representable.
++    pub traffic: Option<(u64, u64)>,
+ }
+
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -287,6 +290,7 @@ pub fn spawn_engine(peers: Vec<PeerTunnel>, cfg: EngineConfig) -> (EngineHandle,
+     let status = Arc::new(Mutex::new(TunnelStatus {
+         up: false,
+         handshake_age: None,
++        traffic: None,
+         peers: peers
+             .iter()
+             .map(|p| PeerStatus {
+@@ -668,11 +672,17 @@ fn run_engine(
+         // --- status ---------------------------------------------------------
+         {
+             let mut s = status.lock().expect("status lock");
++            let mut traffic = Some((0_u64, 0_u64));
+             let mut any_up = false;
+             let mut freshest: Option<Duration> = None;
+             for (i, peer) in peers.iter().enumerate() {
+-                let up = peer.tunnel.is_up();
+-                let age = peer.tunnel.handshake_age();
++                let (up, age, tx, rx) = peer.tunnel.status_sample();
++                traffic = traffic.and_then(|(a, b)| {
++                    Some((
++                        a.checked_add(u64::try_from(tx).ok()?)?,
++                        b.checked_add(u64::try_from(rx).ok()?)?,
++                    ))
++                });
+                 any_up |= up;
+                 if up {
+                     freshest = Some(match (freshest, age) {
+@@ -685,6 +695,7 @@ fn run_engine(
+                     ps.handshake_age = age;
+                 }
+             }
++            s.traffic = traffic;
+             s.up = any_up;
+             s.handshake_age = if any_up {
+                 freshest.filter(|d| *d != Duration::MAX)
+diff --git a/src/tunnel.rs b/src/tunnel.rs
+index 2cadea5..f68e1cc 100644
+--- a/src/tunnel.rs
++++ b/src/tunnel.rs
+@@ -308,6 +308,13 @@ impl WgTunnel {
+         matches!(self.handshake_age(), Some(age) if age < SESSION_TTL)
+     }
+
++    /// One sample for the status publisher; do not recompute stats for every field.
++    pub(crate) fn status_sample(&self) -> (bool, Option<Duration>, usize, usize) {
++        let (age, tx, rx, _, _) = self.tunn.stats();
++        let up = !self.tunn.is_expired() && age.is_some_and(|a| a < SESSION_TTL);
++        (up, age, tx, rx)
++    }
++
+     /// (tx_bytes, rx_bytes) of *decrypted* tunnel payload, from boringtun.
+     pub fn payload_bytes(&self) -> (usize, usize) {
+         let (_, tx, rx, _, _) = self.tunn.stats();
+diff --git a/tests/e2e.rs b/tests/e2e.rs
+index 3666501..79af387 100644
+--- a/tests/e2e.rs
++++ b/tests/e2e.rs
+@@ -64,6 +64,13 @@ fn smol_now(epoch: StdInstant) -> SmolInstant {
+ // Peer harness (test code only).
+ // ---------------------------------------------------------------------------
+
++// Independent test oracle at the peer's IP-device boundary, not tunnel stats.
++#[derive(Default)]
++struct PeerBytes {
++    client_tx: std::sync::atomic::AtomicU64,
++    client_rx: std::sync::atomic::AtomicU64,
++}
++
+ fn spawn_peer(
+     peer_priv: [u8; 32],
+     client_pub: [u8; 32],
+@@ -72,8 +79,10 @@ fn spawn_peer(
+     stop: Arc<AtomicBool>,
+     peer_ip: Ipv4Addr,
+     mtu: usize,
+-) -> std::thread::JoinHandle<()> {
+-    std::thread::Builder::new()
++) -> (Arc<PeerBytes>, std::thread::JoinHandle<()>) {
++    let bytes = Arc::new(PeerBytes::default());
++    let meter = bytes.clone();
++    let thread = std::thread::Builder::new()
+         .name("wgproxyrs-test-peer".into())
+         .spawn(move || {
+             let epoch = StdInstant::now();
+@@ -122,10 +131,16 @@ fn spawn_peer(
+                 inbound.clear();
+                 tunn.poll(&mut inbound);
+                 for packet in inbound.drain(..) {
++                    meter
++                        .client_tx
++                        .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                     device.push_rx(packet);
+                 }
+                 iface.poll(smol_now(epoch), &mut device, &mut sockets);
+                 for packet in device.drain_tx() {
++                    meter
++                        .client_rx
++                        .fetch_add(packet.len() as u64, Ordering::Relaxed);
+                     tunn.encapsulate_ip(&packet);
+                 }
+
+@@ -173,7 +188,8 @@ fn spawn_peer(
+                 std::thread::sleep(Duration::from_millis(1));
+             }
+         })
+-        .expect("spawn peer thread")
++        .expect("spawn peer thread");
++    (bytes, thread)
+ }
+
+ /// Minimal DNS responder: answers A queries for `echo.test` with the
+@@ -229,6 +245,7 @@ fn build_dns_response(query: &[u8], answer: Ipv4Addr) -> Option<Vec<u8>> {
+ // ---------------------------------------------------------------------------
+
+ struct Harness {
++    peer_bytes: Arc<PeerBytes>,
+     engine: EngineHandle,
+     engine_thread: Option<std::thread::JoinHandle<()>>,
+     peer_stop: Arc<AtomicBool>,
+@@ -328,7 +345,7 @@ async fn start_harness_with(
+     let (client_transport, peer_transport, _a, _b) = make_transports(any, any);
+
+     let peer_stop = Arc::new(AtomicBool::new(false));
+-    let peer_thread = spawn_peer(
++    let (peer_bytes, peer_thread) = spawn_peer(
+         peer_priv,
+         client_pub,
+         opts.peer_psk,
+@@ -393,6 +410,7 @@ async fn start_harness_with(
+     };
+
+     Harness {
++        peer_bytes,
+         engine,
+         engine_thread: Some(engine_thread),
+         peer_stop,
+@@ -732,6 +750,26 @@ async fn psk_absent_or_wrong_never_comes_up() {
+     }
+ }
+
++// Require the *HTTP* snapshot to agree with peer-side plaintext IP lengths.
++async fn assert_peer_meter(h: &Harness, min_tx: u64, min_rx: u64) {
++    let info = h.info_addr.expect("enabled info listener");
++    timeout(Duration::from_secs(3), async {
++        loop {
++            let body = http_get_info(info).await;
++            let tx = h.peer_bytes.client_tx.load(Ordering::Relaxed);
++            let rx = h.peer_bytes.client_rx.load(Ordering::Relaxed);
++            let field =
++                format!(r#""traffic":{{"kind":"inner_ip","tx_bytes":{tx},"rx_bytes":{rx}}}"#);
++            if tx >= min_tx && rx >= min_rx && body.contains(&field) {
++                return;
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .expect("HTTP inner-IP totals never matched independent peer");
++}
++
+ /// Real-UDP variant: two UdpTransports on loopback. Ignored by default
+ /// because Yuki's VM blocks all UDP sends (even loopback); CI runs it
+ /// explicitly with `cargo test -- --ignored`.
+@@ -752,10 +790,14 @@ async fn udp_loopback_e2e() {
+             let peer_t = UdpTransport::new(addr_b, addr_a).unwrap();
+             (Box::new(client_t), Box::new(peer_t), addr_a, addr_b)
+         },
+-        HarnessOpts::default(),
++        HarnessOpts {
++            with_info: true,
++            ..Default::default()
++        },
+     )
+     .await;
+     harness.wait_up().await;
++    assert_peer_meter(&harness, 0, 0).await;
+
+     let mut stream = TcpStream::connect(harness.socks_addr).await.unwrap();
+     socks5_handshake(&mut stream).await;
+@@ -767,6 +809,12 @@ async fn udp_loopback_e2e() {
+     assert_eq!(rep, 0);
+     echo_roundtrip(&mut stream).await;
+
++    assert_peer_meter(
++        &harness,
++        PAYLOAD.len() as u64 + 28,
++        PAYLOAD.len() as u64 + 28,
++    )
++    .await;
+     drop(stream);
+     harness.shutdown();
+ }
+@@ -879,7 +927,7 @@ async fn multi_peer_cryptokey_routing() {
+     let (c1, s1) = memory_pair();
+     let (c2, s2) = memory_pair();
+     let stop = Arc::new(AtomicBool::new(false));
+-    let peer1_thread = spawn_peer(
++    let (meter1, peer1_thread) = spawn_peer(
+         peer1_priv,
+         client_pub,
+         None,
+@@ -888,7 +936,7 @@ async fn multi_peer_cryptokey_routing() {
+         peer1_ip,
+         TUNNEL_MTU,
+     );
+-    let peer2_thread = spawn_peer(
++    let (meter2, peer2_thread) = spawn_peer(
+         peer2_priv,
+         client_pub,
+         None,
+@@ -961,6 +1009,22 @@ async fn multi_peer_cryptokey_routing() {
+     assert_eq!(rep, 0, "peer 2's subnet must connect");
+     echo_roundtrip(&mut s2).await;
+
++    // Both used peers contribute to one engine counter, including control traffic.
++    timeout(Duration::from_secs(3), async {
++        loop {
++            let tx =
++                meter1.client_tx.load(Ordering::Relaxed) + meter2.client_tx.load(Ordering::Relaxed);
++            let rx =
++                meter1.client_rx.load(Ordering::Relaxed) + meter2.client_rx.load(Ordering::Relaxed);
++            if tx > 0 && rx > 0 && engine.status().traffic == Some((tx, rx)) {
++                return;
++            }
++            tokio::time::sleep(Duration::from_millis(5)).await;
++        }
++    })
++    .await
++    .expect("engine totals differ from two peer devices");
++
+     // A destination owned by neither peer is refused.
+     let (_s3, rep) = socks5_connect(socks_addr, Ipv4Addr::new(10, 0, 3, 1), ECHO_PORT).await;
+     assert_ne!(
+@@ -1580,10 +1644,14 @@ async fn udp_loopback_udp_associate() {
+             let peer_t = UdpTransport::new(addr_b, addr_a).unwrap();
+             (Box::new(client_t), Box::new(peer_t), addr_a, addr_b)
+         },
+-        HarnessOpts::default(),
++        HarnessOpts {
++            with_info: true,
++            ..Default::default()
++        },
+     )
+     .await;
+     harness.wait_up().await;
++    assert_peer_meter(&harness, 0, 0).await;
+
+     // Open the control connection, request UDP ASSOCIATE.
+     let mut control = TcpStream::connect(harness.socks_addr).await.unwrap();
+@@ -1618,6 +1686,12 @@ async fn udp_loopback_udp_associate() {
+     assert_eq!(&resp[4..8], &PEER_IP.octets());
+     assert_eq!(&resp[10..], PAYLOAD);
+
++    assert_peer_meter(
++        &harness,
++        PAYLOAD.len() as u64 + 28,
++        PAYLOAD.len() as u64 + 28,
++    )
++    .await;
+     drop(control);
+     harness.shutdown();
+ }

@@ -1,0 +1,106 @@
+name: Native x64 verification
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+      - name: Build and simulation checks
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo build --locked
+          cargo test --locked
+      - name: Native private Unix socket fixture
+        run: |
+          cargo test --locked --test cli -- --list | grep -F 'native_cli_lifecycle_with_three_loopback_fixture_instances: test'
+          cargo test --locked --test cli native_cli_lifecycle_with_three_loopback_fixture_instances -- --ignored --exact
+      - name: Pinned upstream engine
+        run: cargo install wgproxyrs --version '=0.3.0' --locked --root "$RUNNER_TEMP/engine"
+      - name: Isolated actual engine fail-closed fixture
+        env:
+          TRENDPROXY_TEST_ENGINE: ${{ runner.temp }}/engine/bin/wgproxyrs
+        run: |
+          cargo test --locked --bin trendproxy -- --list | grep -F 'daemon::tests::real_engine_three_processes_no_peer_fail_closed: test'
+          cargo test --locked daemon::tests::real_engine_three_processes_no_peer_fail_closed -- --ignored --exact
+      - name: Non-privileged installer fixture
+        run: scripts/test-install.sh target/debug/trendproxy "$RUNNER_TEMP/engine/bin/wgproxyrs"
+      - name: Real TUI PTY smoke (synthetic demo)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pty-venv"
+          "$RUNNER_TEMP/pty-venv/bin/pip" install 'pyte==0.8.2' 'wcwidth==0.9.6'
+          "$RUNNER_TEMP/pty-venv/bin/python" scripts/test-tui-pty.py target/debug/trendproxy
+      - name: Linux one-command offline installer regression
+        run: scripts/test-bootstrap-linux.sh
+      - name: Metrics engine overlay tests
+        run: |
+          mkdir "$RUNNER_TEMP/metrics"
+          TRENDPROXY_ENGINE_TEST=1 scripts/build-engine-metrics.sh "$RUNNER_TEMP/metrics"
+          METRICS_BIN=$(find "$RUNNER_TEMP/metrics" -type f -name wgproxyrs -print -quit)
+          test -n "$METRICS_BIN"
+          TRENDPROXY_TEST_ENGINE="$METRICS_BIN" cargo test --locked daemon::tests::real_engine_three_processes_no_peer_fail_closed -- --ignored --exact
+          mkdir "$RUNNER_TEMP/lab"
+          LAB_BIN=$(scripts/build-engine-lab.sh "$RUNNER_TEMP/lab")
+          test -x "$LAB_BIN"
+          TRENDPROXY_TEST_ENGINE="$METRICS_BIN" TRENDPROXY_TEST_LAB="$LAB_BIN" cargo test --locked daemon::tests::real_three_connected_lab_engines_traffic_isolation -- --ignored --exact
+      - name: Native acceptance harness fixture
+        run: |
+          python3 -B scripts/test-accept-native.py
+          python3 scripts/accept-native.py --fixture --manager target/debug/trendproxy
+
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [stock, metrics]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set user-local fixture temp
+        shell: pwsh
+        run: |
+          $temp = Join-Path $env:LOCALAPPDATA 'Temp\TrendProxy-CI'
+          New-Item -ItemType Directory -Force -Path $temp | Out-Null
+          "TEMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$temp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Install pinned Rust MSVC
+        shell: pwsh
+        run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+      - name: Native compile, lint and unit tests
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw 'fmt failed' }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw 'unit tests failed' }
+      - name: Build Windows x64 verified artifact pair
+        shell: pwsh
+        run: |
+          $metrics = "${{ matrix.flavor }}" -eq "metrics"
+          .\scripts\build-windows.ps1 -OutputDir "$env:RUNNER_TEMP\trendproxy-artifacts" -Metrics:$metrics
+          $release = Get-ChildItem "$env:RUNNER_TEMP\trendproxy-artifacts" -Directory | Select-Object -First 1
+          "TRENDPROXY_TEST_ENGINE=$($release.FullName)\wgproxyrs.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Native Windows private IPC and no-peer engine cleanup
+        shell: pwsh
+        run: |
+          if (-not (cargo test --locked --test cli_windows -- --list | Select-String 'native_windows_three_engine_ipc_and_job_cleanup: test')) { throw 'Native Windows gate missing' }
+          cargo test --locked --test cli_windows native_windows_three_engine_ipc_and_job_cleanup -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { throw 'Native IPC test failed' }
+      - name: Native per-user installer test
+        shell: pwsh
+        run: .\scripts\test-install-windows.ps1
