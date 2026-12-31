@@ -76,11 +76,15 @@ when writing the managed endpoint with its unchanged original port. The
 source is untouched; the preview binds the exact batch and pins, and the
 private copy stores the resulting literal socket address for the pinned
 engine. Preview and confirm do not start a tunnel. A missing, duplicate,
-unused or changed pin is rejected. If your provider rotates the IP, obtain
-a fresh verified pin and import a replacement under a new file ID, test
-it, then switch your group and stop the old profile. No automatic relookup
-or overwrite is attempted. This is the CLI flow; Setup accepts literal-IP
-profiles only. A successful import is not commercial-provider acceptance.
+unused or changed pin is rejected. If the provider rotates the IP, obtain
+a fresh verified pin. Two instances cannot share the same local key and
+peer. To replace in parallel, use a separately issued identity, test it,
+then switch the group. To reuse an identity, keep the original source
+privately, stop and delete the old managed instance, and import under a
+new filename/ID before updating the group. Schedule a maintenance window
+if there is no other eligible route. No automatic relookup or overwrite is
+attempted. This is the CLI flow; Setup accepts literal-IP profiles only.
+A successful import is not commercial-provider acceptance.
 
 ## Custom upstream router
 
