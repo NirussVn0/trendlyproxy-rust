@@ -300,6 +300,97 @@ fn help_and_version_describe_the_actual_binary() {
 }
 
 #[test]
+fn provider_commands_advertise_explicit_endpoint_pins() {
+    let fixture = Fixture::new();
+    for command in ["preview", "import"] {
+        let help = fixture.run(&["provider", command, "--help"]);
+        assert!(help.status.success());
+        assert!(
+            String::from_utf8(help.stdout)
+                .unwrap()
+                .contains("--endpoint-ip")
+        );
+    }
+    assert!(!fixture.state.exists());
+}
+
+#[test]
+fn provider_pins_normalize_only_managed_copy_and_confirmation_binds_source() {
+    const HOST: &str = "endpoint.example.invalid";
+    const PIN: &str = "endpoint.example.invalid=2001:db8::42";
+    let fixture = Fixture::new();
+    let profiles = fixture.configs("surfshark", &[("alpha", 101)]);
+    let source = profiles.join("alpha.conf");
+    let original = fs::read_to_string(&source)
+        .unwrap()
+        .replace("192.0.2.1:51820", &format!("{HOST}:51820"));
+    fs::write(&source, &original).unwrap();
+    let daemon = fixture.daemon();
+
+    let preview = |pins: &[&str]| {
+        fixture.run(&[&["provider", "preview", "surfshark", "surfshark"][..], pins].concat())
+    };
+    let without_pin = preview(&[]).reply(false);
+    assert!(
+        without_pin["error"]
+            .as_str()
+            .unwrap()
+            .contains("--endpoint-ip")
+    );
+    let reply = preview(&["--endpoint-ip", PIN]).reply(true);
+    assert_eq!(reply["rows"][0]["id"], "alpha");
+    assert_eq!(reply["rows"][0]["socks_port"], 20000);
+    assert!(!reply.to_string().contains(HOST));
+    assert!(!reply.to_string().contains(&synthetic_key(101)));
+    let token = reply["token"].as_u64().unwrap().to_string();
+    let confirm = |token: &str, pin: &str| {
+        fixture.run(&[
+            "provider",
+            "import",
+            "surfshark",
+            "surfshark",
+            "--token",
+            token,
+            "--endpoint-ip",
+            pin,
+        ])
+    };
+    confirm(&token, "endpoint.example.invalid=192.0.2.42").reply(false);
+    // Same effective endpoint, different original bytes: must re-preview.
+    fs::write(&source, original.replace(HOST, &HOST.to_ascii_uppercase())).unwrap();
+    confirm(&token, PIN).reply(false);
+    assert!(fixture.rows(&["list"]).is_empty());
+    fs::write(&source, &original).unwrap();
+    let token = preview(&["--endpoint-ip", PIN]).reply(true)["token"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let imported = confirm(&token, PIN).reply(true);
+    assert_eq!(imported[0]["id"], "alpha");
+    assert_eq!(imported[0]["socks_port"], 20000);
+    assert_eq!(imported[0]["desired_running"], false);
+    assert_eq!(
+        fixture.run(&["provider", "list"]).reply(true)["wireguard_labels"]["alpha"],
+        "surfshark"
+    );
+    let managed = fixture.state.join("configs/alpha.conf");
+    assert_eq!(
+        fs::metadata(&managed).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let copy = fs::read_to_string(managed).unwrap();
+    assert_eq!(
+        copy,
+        original.replace(
+            "Endpoint = endpoint.example.invalid:51820",
+            "Endpoint = [2001:db8::42]:51820"
+        )
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    assert!(daemon.shutdown().status.success());
+}
+
+#[test]
 fn doctor_is_offline_and_does_not_claim_a_native_tunnel() {
     let fixture = Fixture::new();
     let output = fixture.run(&["doctor"]);

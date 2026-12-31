@@ -26,10 +26,10 @@
 The same plain WireGuard parser and pinned userspace engine are used for
 Surfshark, Mullvad, Proton VPN and custom profiles. Provider is a display label,
 not a cloud API integration and not a guarantee that a given commercial
-subscription works. Use only authorized owner-provided configurations with
-literal peer endpoint IPs. wg-quick hooks, routing changes, unsupported
-directives and hostname peer endpoints are refused rather than resolved
-silently over the host.
+subscription works. Use only authorized owner-provided configurations.
+wg-quick hooks, routing changes and unsupported directives are refused.
+Literal peer endpoint IPs work as-is. For hostname peer endpoints use the
+explicit pin workflow below; TrendProxy never resolves these names itself.
 
 ```sh
 trendproxy provider preview mullvad /path/to/private/profiles --group work
@@ -45,6 +45,42 @@ If the independent label write fails after import, the receipt explicitly
 reports imported profiles; don't import the same IDs again. Repair the display
 label with `trendproxy provider label mullvad alpha beta` using the actual
 imported IDs.
+
+### Surfshark export with a hostname endpoint
+
+Get a manual WireGuard profile from your own Surfshark account using
+[Surfshark's official guide](https://support.surfshark.com/hc/en-us/articles/19262406140306-How-to-set-up-a-manual-WireGuard-connection-on-Linux).
+If its `Endpoint` has a hostname and port, get a current, verified IP for
+that exact hostname from the provider or via an independent DNS lookup
+you explicitly authorize. That lookup is outside the tunnel at this
+bootstrap stage. Do not copy keys or the entire profile into a command,
+terminal transcript, Slack, or Git.
+
+Pass `--endpoint-ip HOST=IP` to **both** provider commands. The following
+hostname and IP are documentation placeholders; substitute your verified
+values and the preview's token:
+
+```sh
+trendproxy provider preview surfshark /path/to/private/profiles --group work \
+  --endpoint-ip gateway.example.invalid=192.0.2.42
+trendproxy provider import surfshark /path/to/private/profiles --group work \
+  --endpoint-ip gateway.example.invalid=192.0.2.42 --token PREVIEW_TOKEN
+trendproxy start --group work
+trendproxy test --group work
+```
+
+Repeat the flag for each distinct hostname in the batch. Names must be
+fully qualified ASCII DNS hostnames; case and a final dot are normalized.
+Supply IPv6 IPs without brackets in the flag; TrendProxy brackets them
+when writing the managed endpoint with its unchanged original port. The
+source is untouched; the preview binds the exact batch and pins, and the
+private copy stores the resulting literal socket address for the pinned
+engine. Preview and confirm do not start a tunnel. A missing, duplicate,
+unused or changed pin is rejected. If your provider rotates the IP, obtain
+a fresh verified pin and import a replacement under a new file ID, test
+it, then switch your group and stop the old profile. No automatic relookup
+or overwrite is attempted. This is the CLI flow; Setup accepts literal-IP
+profiles only. A successful import is not commercial-provider acceptance.
 
 ## Custom upstream router
 

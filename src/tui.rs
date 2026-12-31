@@ -324,6 +324,7 @@ impl Operation {
                     path: i.path.clone(),
                     group: i.group.clone(),
                     provider: setup.provider,
+                    endpoint_ips: Vec::new(),
                 },
                 None => Request::PreviewImport {
                     path: i.path.clone(),
@@ -336,6 +337,7 @@ impl Operation {
                     group: i.group.clone(),
                     provider: setup.provider,
                     token: *token,
+                    endpoint_ips: Vec::new(),
                 },
                 None => Request::ImportConfirmed {
                     path: i.path.clone(),
