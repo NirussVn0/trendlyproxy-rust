@@ -792,7 +792,8 @@ def process_sample(fleet, rows, seconds=5):
         }
 
 
-def fixture_profiles(root):
+def fixture_profiles(root, count=3):
+    check(count in (1, 3), "fixture supports one or three synthetic profiles")
     engine = root / "mock-engine"
     engine.write_bytes(FIXTURE.read_bytes())
     engine.chmod(0o700)
@@ -802,7 +803,7 @@ def fixture_profiles(root):
     def key(byte):
         return base64.b64encode(bytes([byte] * 32)).decode("ascii")
 
-    for index in (11, 12, 13):
+    for index in range(11, 11 + count):
         # Reserved documentation endpoint, valid only in this non-forwarding fixture.
         path = profiles / f"fixture-{index}.conf"
         path.write_text(
@@ -828,6 +829,12 @@ def preflight_profiles(value, count):
     except OSError:
         raise Blocked("the supplied private profile directory is not accessible") from None
     return folder
+
+
+def survivor_evidence(count, live):
+    if count == 1:
+        return "not tested (single profile)"
+    return "pass (2 live proxy paths)" if live else "pass (2 fixture listeners)"
 
 
 def run_checks(args, report, fleet, profiles, curl, host_ip):
@@ -893,7 +900,7 @@ def run_checks(args, report, fleet, profiles, curl, host_ip):
     # the same arguments cannot stand in for a process that died as collateral.
     with fleet.engines(rows) as original, ExitStack() as recovery:
         target, _ = crash_isolation(fleet, rows, curl, fleet.url, original)
-        checks["isolated_engine_exit_survivors"] = "pass (2 live proxy paths)" if fleet.url else "pass (2 fixture listeners)"
+        checks["isolated_engine_exit_survivors"] = survivor_evidence(len(rows), bool(fleet.url))
         checks["closed_proxy_refusal"] = "pass (SOCKS5h/CONNECT after engine exit)" if fleet.url else "pass (fixture ports)"
 
         automatic = True
@@ -911,7 +918,8 @@ def run_checks(args, report, fleet, profiles, curl, host_ip):
                 wait_recovered(fleet, rows, target, original, seconds=20))
             automatic = False
         checks["automatic_process_recovery"] = (
-            "pass (new engine identity, original survivors unchanged)" if automatic
+            ("pass (new engine identity, original survivors unchanged)" if len(rows) > 1
+             else "pass (new engine identity; no survivor comparison)") if automatic
             else "not proven (fixture used manual restart with verified down host link)"
         )
         if fleet.url:
@@ -933,8 +941,9 @@ def run_checks(args, report, fleet, profiles, curl, host_ip):
     restored = wait_rows(fleet, active, parked, tunnel=not args.fixture)
     verify_tui(fleet)
     if fleet.url:
-        wave(curl, fleet.url, restored, "socks5h")
-        wave(curl, fleet.url, restored, "connect")
+        if restored:
+            wave(curl, fleet.url, restored, "socks5h")
+            wave(curl, fleet.url, restored, "connect")
         probe_one(curl, fleet.url, "socks5h", target, expect_closed=True)
         probe_one(curl, fleet.url, "connect", target, expect_closed=True)
     else:
@@ -990,13 +999,13 @@ def parse_args():
     parser.add_argument("--profiles", help="private directory with exactly --count .conf profiles")
     parser.add_argument("--probe-url", help="owner-controlled HTTPS hostname returning one IP")
     parser.add_argument("--host-ip", help="optional known host egress IP to compare, never fetched directly")
-    parser.add_argument("--count", type=int, choices=(3, 10, 20, 50), default=3)
+    parser.add_argument("--count", type=int, choices=(1, 3, 10, 20, 50), default=3)
     parser.add_argument("--soak-hours", type=int, choices=range(1, 73), metavar="1..72")
     parser.add_argument("--fixture", action="store_true", help="native IPC/lifecycle, no provider traffic")
     args = parser.parse_args()
     if args.fixture:
-        if args.count != 3 or any((args.engine, args.profiles, args.probe_url, args.host_ip, args.soak_hours)):
-            parser.error("--fixture uses exactly three synthetic profiles and accepts no live inputs")
+        if args.count not in (1, 3) or any((args.engine, args.profiles, args.probe_url, args.host_ip, args.soak_hours)):
+            parser.error("--fixture uses one or three synthetic profiles and accepts no live inputs")
     elif not args.profiles or not args.probe_url:
         parser.error("live mode requires --profiles and --probe-url; use --fixture otherwise")
     return args
@@ -1030,7 +1039,7 @@ def main():
                 report["manager"] = {"version": "0.2.0", "sha256": sha256_file(manager)}
                 url, curl, host_ip = None, None, None
                 if args.fixture:
-                    engine, profiles = fixture_profiles(root)
+                    engine, profiles = fixture_profiles(root, args.count)
                 else:
                     url = checked_url(args.probe_url)
                     try:

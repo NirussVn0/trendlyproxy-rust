@@ -61,6 +61,7 @@ jobs:
         run: |
           python3 -B scripts/test-accept-native.py
           python3 scripts/accept-native.py --fixture --manager target/debug/trendproxy
+          python3 scripts/accept-native.py --fixture --count 1 --manager target/debug/trendproxy
 
   windows-x64:
     runs-on: windows-2025

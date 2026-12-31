@@ -27,6 +27,26 @@ spec.loader.exec_module(accept)
 
 
 class AcceptanceChecks(unittest.TestCase):
+    def test_single_profile_fixture_does_not_claim_survivor_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="tp-one-") as temp:
+            _, profiles = accept.fixture_profiles(Path(temp), count=1)
+            self.assertEqual(len(list(profiles.glob("*.conf"))), 1)
+        self.assertEqual(accept.survivor_evidence(1, True),
+                         "not tested (single profile)")
+        self.assertEqual(accept.survivor_evidence(3, True),
+                         "pass (2 live proxy paths)")
+        self.assertEqual(accept.survivor_evidence(3, False),
+                         "pass (2 fixture listeners)")
+
+    def test_single_profile_cli_options_are_explicit(self):
+        with patch.object(sys, "argv", ["accept-native.py", "--fixture", "--count", "1"]):
+            args = accept.parse_args()
+            self.assertEqual(args.count, 1)
+            self.assertTrue(args.fixture)
+        with patch.object(sys, "argv", ["accept-native.py", "--fixture", "--count", "10"]):
+            with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                accept.parse_args()
+
     def test_success_status_is_for_checks_run_not_full_provider_gate(self):
         for fixture in (False, True):
             report = accept.acceptance_report(fixture)
