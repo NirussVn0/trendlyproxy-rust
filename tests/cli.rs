@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixListener},
     path::PathBuf,
@@ -509,6 +509,14 @@ fn native_cli_lifecycle_with_three_loopback_fixture_instances() {
         for name in ["socks_port", "http_port", "info_port"] {
             assert!(ports.insert(port(row, name)), "duplicate assigned port");
         }
+        assert_eq!(
+            row["socks_url"],
+            format!("socks5h://127.0.0.1:{}", port(row, "socks_port"))
+        );
+        assert_eq!(
+            row["http_connect_url"],
+            format!("http://127.0.0.1:{}", port(row, "http_port"))
+        );
     }
     fixture
         .run(&["import", "lab-sources", "--group", "lab"])
@@ -583,6 +591,24 @@ fn native_cli_lifecycle_with_three_loopback_fixture_instances() {
     assert_eq!(row(&stopped, manual)["data"]["process"], "stopped");
     let logs = fixture.run(&["logs", "--all"]).reply(true);
     assert!(row(&logs, manual)["data"]["events"].is_array());
+
+    // A stable group publishes both usable-format URLs through the real CLI,
+    // but a stopped member never gives a client an egress path.
+    let (socks, http) = group_fixture_ports();
+    let group = fixture
+        .run(&[
+            "group",
+            "set",
+            "lab",
+            "--socks-port",
+            &socks.to_string(),
+            "--http-port",
+            &http.to_string(),
+            "--preferred",
+            manual,
+        ])
+        .reply(true);
+    assert_blocked_group(&group, socks, http);
 
     // Hold a foreground engine after it binds all its ports, but before
     // it emits ready. The old daemon must reap this owned child before a
@@ -678,6 +704,10 @@ fn native_cli_lifecycle_with_three_loopback_fixture_instances() {
         assert_open(active);
     }
     assert_eq!(fixture.launches().len(), 7);
+    let saved_groups = fixture.rows(&["group", "list"]);
+    assert_eq!(saved_groups.len(), 1);
+    assert_eq!(saved_groups[0]["policy"]["preferred"], manual);
+    assert_blocked_group(&saved_groups[0], socks, http);
 
     // A busy port must fail that operation; untouched instances stay owned.
     let busy_dir = fixture.configs("busy-source", &[("busy", 14)]);
@@ -727,6 +757,67 @@ fn native_cli_lifecycle_with_three_loopback_fixture_instances() {
     fixture.run(&["logs", "--all"]).reply(true);
     fixture.run(&["stop", "--all"]).reply(true);
     assert!(daemon.shutdown().status.success());
+}
+
+fn group_fixture_ports() -> (u16, u16) {
+    let mut held = Vec::new();
+    for port in (22000..=22999).rev() {
+        if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            held.push((port, listener));
+            if held.len() == 2 {
+                return (held[0].0, held[1].0);
+            }
+        }
+    }
+    panic!("no free localhost group ports");
+}
+
+fn assert_blocked_group(group: &Value, socks: u16, http: u16) {
+    assert_eq!(group["socks_url"], format!("socks5h://127.0.0.1:{socks}"));
+    assert_eq!(
+        group["http_connect_url"],
+        format!("http://127.0.0.1:{http}")
+    );
+    assert_eq!(group["listener_active"], true);
+    assert!(group["selected"].is_null());
+
+    let canary = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    canary.set_nonblocking(true).unwrap();
+    let target = canary.local_addr().unwrap().port();
+    let connect = |port| {
+        let socket =
+            TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), SHORT_TIMEOUT).unwrap();
+        socket.set_read_timeout(Some(SHORT_TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(SHORT_TIMEOUT)).unwrap();
+        socket
+    };
+    let mut client = connect(http);
+    write!(
+        client,
+        "CONNECT 127.0.0.1:{target} HTTP/1.1\r\nHost: 127.0.0.1:{target}\r\n\r\n"
+    )
+    .unwrap();
+    let mut prefix = [0; 12];
+    client.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 503");
+
+    let mut client = connect(socks);
+    client.write_all(&[5, 1, 0]).unwrap();
+    let mut reply = [0; 2];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(reply, [5, 0]);
+    let [hi, lo] = target.to_be_bytes();
+    client
+        .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, hi, lo])
+        .unwrap();
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(reply[0], 5);
+    assert_ne!(reply[1], 0);
+    assert_eq!(
+        canary.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "blocked group must not dial the client destination on the host"
+    );
 }
 
 fn id(row: &Value) -> &str {

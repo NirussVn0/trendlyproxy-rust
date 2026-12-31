@@ -117,7 +117,9 @@ The group endpoints themselves are host-local, not per-client authenticated.
 ```sh
 trendproxy provider upstream-import /private/upstream-office.toml
 trendproxy provider upstream-start office
+trendproxy group set work --socks-port 22000 --http-port 22001 --preferred upstream:office
 trendproxy provider list
+trendproxy group list
 ```
 
 The import performs an HTTPS IP probe through the **exact** draft using a
@@ -128,8 +130,11 @@ the custom upstream eligible for a group. Stop revokes sessions and the
 durable intent, without changing credentials. Repeating Start on a healthy
 already-enabled upstream does not reset the stream. Custom upstreams are
 immutable by ID in this candidate; add a new ID to replace configuration.
-Use a group endpoint to access a custom upstream. Missing or corrupt
-credentials block that member, not a healthy independent alternative.
+Use a group endpoint to access a custom upstream. Wait for `provider list`
+to report `internet: "reachable"` for the intended member and for
+`group list` to show it as `selected` before testing the local ports.
+Missing or corrupt credentials block that member, not a healthy independent
+alternative.
 
 ## Stable group endpoint
 
@@ -168,9 +173,25 @@ Existing ports cannot be silently changed: explicitly remove/recreate the
 group to change ports. WireGuard IDs and custom IDs are distinct:
 `upstream:office` addresses the custom proxy with ID office.
 
-For a regular client, configure SOCKS5 with remote hostname resolution
-(`socks5h://127.0.0.1:22000`) or HTTP CONNECT
-(`http://127.0.0.1:22001`). If all eligible proxies fail, the group refuses
+Copy `socks_url` or `http_connect_url` from the `group set` or `group list`
+JSON (for example, `socks5h://127.0.0.1:22000` and
+`http://127.0.0.1:22001`). `list` returns the equivalent URLs for individual
+WireGuard instances. These are loopback addresses on the daemon machine.
+An assigned URL is not an open or verified connection: check
+`listener_active` and the last `selected`/status before testing through the
+actual client. In particular, a group with bound ports may reject all
+requests until a current egress check succeeds.
+
+For example, on the daemon machine use an HTTPS destination you control
+(the example IP endpoint from the first step can also be used). Curlrc and
+`NO_PROXY` cannot bypass the explicitly chosen local proxy in these examples:
+
+```sh
+curl --disable --noproxy "" --fail --max-time 8 --proxy socks5h://127.0.0.1:22000 https://YOUR-TRUSTED-IP-ENDPOINT/ip
+curl --disable --noproxy "" --fail --max-time 8 --proxy http://127.0.0.1:22001 https://YOUR-TRUSTED-IP-ENDPOINT/ip
+```
+
+If all eligible proxies fail, the group refuses
 new requests, never tries the destination on the host. HTTP CONNECT headers
 are limited to 8192 bytes; for oversized headers, the relay attempts 400 and
 closes promptly without consuming the remainder. A TCP reset or EOF may
@@ -211,9 +232,11 @@ also be configured not to fallback to its own direct path.
   does not authorize a route. A group publication write failure blocks routing
   until explicit restart/recovery.
 - Local proof: pure policy, actual loopback proxy protocols, synthetic verified
-  health through manager group listener, isolated HTTPS fixture through two
-  distinct custom HTTP upstreams (wrong authentication refuses save, valid
-  import, Start/probe, eligible backup selection, duplicate Start and Stop).
+  health through manager group listener, and isolated HTTPS traffic from
+  curl through both group ports via authenticated SOCKS5 and HTTP CONNECT
+  upstreams (wrong authentication refuses save, valid import, Start/probe,
+  eligible backup selection, duplicate Start, durable Stop and port restore).
+  TLS trust in the test uses only a generated fixture certificate.
   Native IPC smoke only where available. Windows CI also exercises provider
   label persistence, scheduled group restoration, durable Stop, both local
   protocols refusing an unverified route and removal of group endpoints.

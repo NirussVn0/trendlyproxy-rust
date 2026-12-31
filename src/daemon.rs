@@ -69,6 +69,13 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_RECOVERIES: usize = 5;
 const STABLE_PROCESS: Duration = Duration::from_secs(5 * 60);
 
+fn proxy_urls(socks_port: u16, http_port: u16) -> (String, String) {
+    (
+        format!("socks5h://127.0.0.1:{socks_port}"),
+        format!("http://127.0.0.1:{http_port}"),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Selector {
     Id(String),
@@ -970,10 +977,12 @@ impl Manager {
             .map(|slot| short_lock(&slot.view).clone())
             .unwrap_or_default();
         let tunnel = tunnel_label(view.health.as_ref());
+        let (socks_url, http_connect_url) = proxy_urls(instance.socks_port, instance.http_port);
         json!({
             "id":instance.id,"name":instance.name,"group":instance.group,
             "country":instance.country,"tags":instance.tags,
             "socks_port":instance.socks_port,"http_port":instance.http_port,"info_port":instance.info_port,
+            "socks_url":socks_url,"http_connect_url":http_connect_url,
             "desired_running":instance.desired_running,
             "process":view.process.unwrap_or("stopped"),
             "tunnel":tunnel,"internet":internet_label(view.egress.as_ref(),view.egress_failed),"host_link":view.host_link.label(),
