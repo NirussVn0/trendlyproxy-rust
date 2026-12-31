@@ -38,6 +38,23 @@ class AcceptanceChecks(unittest.TestCase):
         self.assertEqual(accept.survivor_evidence(3, False),
                          "pass (2 fixture listeners)")
 
+    def test_provider_import_commands_bind_same_explicit_pins(self):
+        profile = Path("/private/profiles")
+        args = accept.argparse.Namespace(provider="surfshark",
+                                         endpoint_ip=["vpn.example=192.0.2.1"])
+        preview, confirm = accept.import_commands(args, profile, 123)
+        self.assertEqual(preview, ["provider", "preview", "surfshark", str(profile),
+                                   "--group", "acceptance", "--endpoint-ip",
+                                   "vpn.example=192.0.2.1"])
+        self.assertEqual(confirm, ["provider", "import", "surfshark", str(profile),
+                                   "--group", "acceptance", "--endpoint-ip",
+                                   "vpn.example=192.0.2.1", "--token", "123"])
+        args.provider, args.endpoint_ip = None, []
+        preview, confirm = accept.import_commands(args, profile, 123)
+        self.assertEqual(preview[0], "preview-import")
+        self.assertEqual(confirm[0], "import")
+        self.assertNotIn("--endpoint-ip", confirm)
+
     def test_single_profile_cli_options_are_explicit(self):
         with patch.object(sys, "argv", ["accept-native.py", "--fixture", "--count", "1"]):
             args = accept.parse_args()

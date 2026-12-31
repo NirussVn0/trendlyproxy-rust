@@ -837,17 +837,32 @@ def survivor_evidence(count, live):
     return "pass (2 live proxy paths)" if live else "pass (2 fixture listeners)"
 
 
+def import_commands(args, profiles, token):
+    common = [str(profiles), "--group", "acceptance"]
+    if args.provider:
+        for pin in args.endpoint_ip:
+            common.extend(["--endpoint-ip", pin])
+        preview = ["provider", "preview", args.provider, *common]
+        confirm = ["provider", "import", args.provider, *common, "--token", str(token)]
+    else:
+        preview = ["preview-import", *common]
+        confirm = ["import", *common, "--token", str(token)]
+    return preview, confirm
+
+
 def run_checks(args, report, fleet, profiles, curl, host_ip):
     checks = report["checks"]
     fleet.start()
     checks["owner_only_unix_ipc"] = "pass"
 
-    data = fleet.call("preview-import", str(profiles), "--group", "acceptance", timeout=25)
+    preview, _ = import_commands(args, profiles, 0)
+    data = fleet.call(*preview, timeout=25)
     check(isinstance(data, dict) and type(data.get("token")) is int
           and len(parse_rows(fleet.call("list"))) == 0, "preview failed or wrote state")
     preview_rows = data.get("rows")
     check(isinstance(preview_rows, list) and len(preview_rows) == args.count, "preview count mismatch")
-    fleet.call("import", str(profiles), "--group", "acceptance", "--token", str(data["token"]), timeout=25)
+    _, confirm = import_commands(args, profiles, data["token"])
+    fleet.call(*confirm, timeout=25)
     stopped = fleet.rows()
     check(len(stopped) == args.count and all(not r.desired and r.process == "stopped" for r in stopped),
           "import count or initial parked state mismatch")
@@ -998,14 +1013,20 @@ def parse_args():
     parser.add_argument("--engine", help="pinned wgproxyrs executable (default: sibling or PATH)")
     parser.add_argument("--profiles", help="private directory with exactly --count .conf profiles")
     parser.add_argument("--probe-url", help="owner-controlled HTTPS hostname returning one IP")
+    parser.add_argument("--provider", choices=("surfshark", "mullvad", "proton", "custom"),
+                        help="explicit provider tag for profile import")
+    parser.add_argument("--endpoint-ip", action="append", default=[],
+                        help="repeat verified HOST=IP pin for provider import; no lookup")
     parser.add_argument("--host-ip", help="optional known host egress IP to compare, never fetched directly")
     parser.add_argument("--count", type=int, choices=(1, 3, 10, 20, 50), default=3)
     parser.add_argument("--soak-hours", type=int, choices=range(1, 73), metavar="1..72")
     parser.add_argument("--fixture", action="store_true", help="native IPC/lifecycle, no provider traffic")
     args = parser.parse_args()
     if args.fixture:
-        if args.count not in (1, 3) or any((args.engine, args.profiles, args.probe_url, args.host_ip, args.soak_hours)):
+        if args.count not in (1, 3) or any((args.engine, args.profiles, args.probe_url, args.host_ip, args.soak_hours, args.provider, args.endpoint_ip)):
             parser.error("--fixture uses one or three synthetic profiles and accepts no live inputs")
+    elif args.endpoint_ip and not args.provider:
+        parser.error("--endpoint-ip requires explicit --provider")
     elif not args.profiles or not args.probe_url:
         parser.error("live mode requires --profiles and --probe-url; use --fixture otherwise")
     return args

@@ -84,7 +84,28 @@ trendproxy logs --group lab
 trendproxy stop --group lab
 ```
 
-Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits the install directory. The MVP requires literal peer endpoint IPs; hostname endpoints and unsupported wg-quick directives are refused rather than triggering hidden host DNS or routing changes. Never commit provider profiles or private keys.
+Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits the install directory. Literal peer IPs work directly. For a hostname endpoint (such as Surfshark), use the explicit provider preview/import pin workflow below. Unsupported wg-quick directives remain refused; no hidden host DNS or routing changes. Never commit provider profiles or private keys.
+
+### Surfshark with a hostname endpoint
+
+Download the WireGuard profile from your own Surfshark account. Obtain the
+server's IP from a trusted provider source; do not send private keys in chat.
+For each hostname endpoint, replace the example host and IP below with your
+verified pair (repeat the flag for multiple hostnames):
+
+```sh
+trendproxy provider preview surfshark /private/profiles --group ai \
+  --endpoint-ip HOST=IP
+trendproxy provider import surfshark /private/profiles --group ai \
+  --endpoint-ip HOST=IP --token PREVIEW_TOKEN
+trendproxy start --group ai
+trendproxy list
+trendproxy test --group ai
+```
+
+The source stays untouched; the managed copy uses the pinned IP. The exact
+source and pins are checked again on confirmation. No automatic host DNS,
+provider API or password login. See [provider safety](docs/GROUPS.md).
 
 ## Operator workflow
 
@@ -122,7 +143,7 @@ python3 scripts/accept-native.py --count 1 --manager /path/to/trendproxy \
   --probe-url https://your-owned-host.example/ip
 ```
 
-One profile cannot demonstrate independence between peers. The default
+For an original hostname-based Surfshark profile, append `--provider surfshark --endpoint-ip HOST=IP` with the verified host and IP. One profile cannot demonstrate independence between peers. The default
 three-profile acceptance remains the minimum multi-instance check. See
 [operations](docs/OPERATIONS.md) for exit-IP comparison and safety limits.
 
