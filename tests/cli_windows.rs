@@ -447,6 +447,11 @@ fn native_windows_provider_group_fail_closed_and_restore() {
     );
     assert_eq!(saved["socks_port"], socks);
     assert_eq!(saved["http_port"], http);
+    for data in [&group["data"], saved] {
+        assert_eq!(data["socks_url"], format!("socks5h://127.0.0.1:{socks}"));
+        assert_eq!(data["http_connect_url"], format!("http://127.0.0.1:{http}"));
+        assert_eq!(data["listener_active"], true);
+    }
     assert!(saved["selected"].is_null());
     assert_eq!(
         f.run(&["provider", "list"])["data"]["wireguard_labels"],

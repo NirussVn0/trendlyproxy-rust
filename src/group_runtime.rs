@@ -421,9 +421,12 @@ impl Manager {
             .zip(decision.generation)
             .map(|(id, generation)| (id.to_owned(), generation));
         let audit_id = format!("group-{}", group.socks_port);
-        let status = json!({"policy":group.policy,"socks_port":group.socks_port,"http_port":group.http_port,"audit_id":audit_id,
-            "selected":decision.selected,"reason":decision.reason,"next_rotation":decision.next,
-            "next_candidate":decision.next_candidate,"listener_active":hub.listeners.get(name).is_some_and(|l|!l.task.is_finished())});
+        let mut status = Self::group_listener_view(&hub.listeners, &group);
+        status["audit_id"] = json!(audit_id);
+        status["selected"] = json!(decision.selected);
+        status["reason"] = json!(decision.reason);
+        status["next_rotation"] = json!(decision.next);
+        status["next_candidate"] = json!(decision.next_candidate);
         let mut proposed = hub.catalog.clone();
         proposed.put(group)?;
         if decision.state_changed {
@@ -663,6 +666,15 @@ impl Manager {
         ))
     }
 
+    fn group_listener_view(listeners: &BTreeMap<String, Listener>, record: &StoredGroup) -> Value {
+        let (socks_url, http_connect_url) = proxy_urls(record.socks_port, record.http_port);
+        json!({
+            "policy":record.policy,"socks_port":record.socks_port,"http_port":record.http_port,
+            "socks_url":socks_url,"http_connect_url":http_connect_url,
+            "listener_active":listeners.get(&record.policy.group).is_some_and(|l|!l.task.is_finished()),
+        })
+    }
+
     pub(super) async fn group_list(&self) -> Result<Reply> {
         let hub = self.groups.lock().await;
         ensure!(!hub.failed, "group sidecar unavailable");
@@ -671,11 +683,31 @@ impl Manager {
             .entries()
             .iter()
             .map(|record| {
-                hub.views.get(&record.policy.group).cloned().unwrap_or_else(||json!({
-                "policy":record.policy,"socks_port":record.socks_port,"http_port":record.http_port,
-                "selected":null,"reason":"not_checked","next_rotation":null,"listener_active":
-                hub.listeners.get(&record.policy.group).is_some_and(|l|!l.task.is_finished())
-            }))
+                let mut view = Self::group_listener_view(&hub.listeners, record);
+                if let Some(cached) = hub
+                    .views
+                    .get(&record.policy.group)
+                    .and_then(Value::as_object)
+                {
+                    // Copy only the last policy decision; listener liveness and
+                    // endpoint addresses above are the current local view.
+                    for key in [
+                        "audit_id",
+                        "selected",
+                        "reason",
+                        "next_rotation",
+                        "next_candidate",
+                    ] {
+                        if let Some(value) = cached.get(key) {
+                            view[key] = value.clone();
+                        }
+                    }
+                } else {
+                    view["selected"] = Value::Null;
+                    view["reason"] = json!("not_checked");
+                    view["next_rotation"] = Value::Null;
+                }
+                view
             })
             .collect::<Vec<_>>();
         Ok(Reply::success(json!(rows)))
@@ -1238,13 +1270,88 @@ mod tests {
         assert!(custom_retry("one", 3) >= Duration::from_secs(20));
         assert_eq!(custom_retry("one", u32::MAX), Duration::from_secs(300));
     }
+    // Fixture upstreams accept only the test hostname and exact credentials.
+    // They dial the local TLS origin themselves, so an accidental client-side
+    // resolution or direct fallback cannot produce the expected payload.
+    #[cfg(unix)]
+    async fn connect_fixture_origin(
+        client: &mut tokio::net::TcpStream,
+        protocol: Protocol,
+        tls_port: u16,
+    ) -> Result<()> {
+        const HOST: &[u8] = b"fixture.invalid";
+        match protocol {
+            Protocol::HttpConnect => {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    ensure!(header.len() < 4096, "oversized fixture request");
+                    header.push(client.read_u8().await?);
+                }
+                let header = std::str::from_utf8(&header)?;
+                if !header.starts_with(&format!("CONNECT fixture.invalid:{tls_port} HTTP/1.1\r\n"))
+                    || !header
+                        .lines()
+                        .any(|line| line == "Proxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=")
+                {
+                    client.write_all(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"
+                    ).await?;
+                    bail!("fixture CONNECT authentication or destination rejected");
+                }
+            }
+            Protocol::Socks5 => {
+                ensure!(client.read_u8().await? == 5, "fixture SOCKS version");
+                let methods_len = client.read_u8().await?;
+                let mut methods = vec![0; methods_len.into()];
+                client.read_exact(&mut methods).await?;
+                ensure!(methods.contains(&2), "fixture SOCKS credentials required");
+                client.write_all(&[5, 2]).await?;
+                ensure!(client.read_u8().await? == 1, "fixture SOCKS auth version");
+                let user_len = client.read_u8().await?;
+                let mut user = vec![0; user_len.into()];
+                client.read_exact(&mut user).await?;
+                let pass_len = client.read_u8().await?;
+                let mut pass = vec![0; pass_len.into()];
+                client.read_exact(&mut pass).await?;
+                if user != b"testuser" || pass != b"testpass" {
+                    client.write_all(&[1, 1]).await?;
+                    bail!("fixture SOCKS authentication rejected");
+                }
+                client.write_all(&[1, 0]).await?;
+                let mut request = [0; 5];
+                client.read_exact(&mut request).await?;
+                ensure!(
+                    request == [5, 1, 0, 3, HOST.len() as u8],
+                    "expected delegated hostname"
+                );
+                let mut host = [0; HOST.len()];
+                client.read_exact(&mut host).await?;
+                ensure!(
+                    host == HOST && client.read_u16().await? == tls_port,
+                    "wrong fixture destination"
+                );
+            }
+        }
+        let mut target = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, tls_port)).await?;
+        match protocol {
+            Protocol::HttpConnect => {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?
+            }
+            Protocol::Socks5 => client.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?,
+        }
+        tokio::io::copy_bidirectional(client, &mut target).await?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "requires system curl, openssl and python3; isolated local TLS only"]
     async fn custom_https_test_before_save_start_group_failover_stop() {
         use crate::group_policy::Mode;
         use std::os::unix::fs::OpenOptionsExt;
-        use tokio::net::TcpStream;
+        let _ports = FIXTURE_PORTS.lock().await;
         let temp = tempfile::tempdir().unwrap();
         let cert = temp.path().join("fixture-cert.pem");
         let key = temp.path().join("fixture-key.pem");
@@ -1285,8 +1392,12 @@ while True:
                 part=t.recv(2048)
                 if not part: break
                 data+=part
-            if b'GET /ip ' in data:
+            body=None
+            if data.startswith(b'GET /ip '):
                 body=b'192.0.2.45'
+            if data.startswith(b'GET /payload '):
+                body=b'TrendProxy TLS payload, not a health check'
+            if body is not None:
                 t.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body)
     except (OSError,ssl.SSLError): c.close()
 "#;
@@ -1310,47 +1421,36 @@ while True:
         let tls_port: u16 = port_line.trim().parse().unwrap();
         let mut tasks = JoinSet::new();
         let mut proxy_ports = Vec::new();
-        for _ in 0..2 {
+        for protocol in [Protocol::Socks5, Protocol::HttpConnect] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             proxy_ports.push(listener.local_addr().unwrap().port());
-            tasks.spawn(async move{
-                let mut sessions=JoinSet::new();
-                loop{
-                    let (mut client,_)=listener.accept().await.unwrap();
-                    sessions.spawn(async move{
-                        let mut header=Vec::new();
-                        loop{
-                            let mut one=[0];
-                            if client.read(&mut one).await.unwrap_or(0)==0{return}
-                            header.push(one[0]);
-                            if header.ends_with(b"\r\n\r\n"){break}
-                            if header.len()>4096{return}
-                        }
-                        let header=String::from_utf8_lossy(&header);
-                        let correct=header.starts_with(&format!("CONNECT fixture.invalid:{tls_port} HTTP/1.1\r\n"))
-                            && header.contains("Proxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M=");
-                        if !correct {
-                            let _=client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
-                            return
-                        }
-                        let Ok(mut target)=TcpStream::connect((Ipv4Addr::LOCALHOST,tls_port)).await else{return};
-                        if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_ok(){
-                            let _=tokio::io::copy_bidirectional(&mut client,&mut target).await;
-                        }
+            tasks.spawn(async move {
+                let mut sessions = JoinSet::new();
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    sessions.spawn(async move {
+                        let _ = timeout(
+                            Duration::from_secs(10),
+                            connect_fixture_origin(&mut client, protocol, tls_port),
+                        )
+                        .await;
                     });
-                    while sessions.try_join_next().is_some(){}
+                    while sessions.try_join_next().is_some() {}
                 }
             });
         }
-        let probe =
-            Probe::with_test_ca(format!("https://fixture.invalid:{tls_port}/ip"), cert).unwrap();
+        let probe = Probe::with_test_ca(
+            format!("https://fixture.invalid:{tls_port}/ip"),
+            cert.clone(),
+        )
+        .unwrap();
         let mut manager = Manager::new(
             Registry::open(&temp.path().join("state")).unwrap(),
             Engine::new(PathBuf::from("/bin/false")).unwrap(),
         );
         manager.egress_probe = Some(probe.clone());
         let manager = Arc::new(manager);
-        let write_profile = |id: &str, port: u16, password: &str| {
+        let write_profile = |id: &str, port: u16, protocol: &str, password: &str| {
             let path = temp.path().join(format!("upstream-{id}.toml"));
             let mut file = OpenOptions::new()
                 .create_new(true)
@@ -1359,23 +1459,33 @@ while True:
                 .open(&path)
                 .unwrap();
             use std::io::Write;
-            write!(file,"id = \"{id}\"\nname = \"{id}\"\ngroup = \"work\"\nprotocol = \"http_connect\"\nhost = \"127.0.0.1\"\nport = {port}\nusername = \"testuser\"\npassword = \"{password}\"\n").unwrap();
+            write!(file,"id = \"{id}\"\nname = \"{id}\"\ngroup = \"work\"\nprotocol = \"{protocol}\"\nhost = \"127.0.0.1\"\nport = {port}\nusername = \"testuser\"\npassword = \"{password}\"\n").unwrap();
             path
         };
-        let bad = manager
-            .dispatch(Request::UpstreamImport {
-                path: write_profile("bad", proxy_ports[0], "wrong"),
-            })
-            .await;
-        assert!(!bad.ok);
-        assert_eq!(
-            manager.dispatch(Request::ProviderList).await.data["upstreams"],
-            json!([])
-        );
-        for (i, id) in ["primary", "backup"].into_iter().enumerate() {
+        for (i, (id, protocol)) in [("primary", "socks5"), ("backup", "http_connect")]
+            .into_iter()
+            .enumerate()
+        {
+            let count_before = manager.dispatch(Request::ProviderList).await.data["upstreams"]
+                .as_array()
+                .unwrap()
+                .len();
+            let bad = manager
+                .dispatch(Request::UpstreamImport {
+                    path: write_profile(&format!("bad-{id}"), proxy_ports[i], protocol, "wrong"),
+                })
+                .await;
+            assert!(!bad.ok);
+            assert_eq!(
+                manager.dispatch(Request::ProviderList).await.data["upstreams"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                count_before,
+            );
             let result = manager
                 .dispatch(Request::UpstreamImport {
-                    path: write_profile(id, proxy_ports[i], "testpass"),
+                    path: write_profile(id, proxy_ports[i], protocol, "testpass"),
                 })
                 .await;
             assert!(result.ok, "{result:?}");
@@ -1434,6 +1544,49 @@ while True:
             probe.check(socks_port).await.unwrap().exit_ip.to_string(),
             "192.0.2.45"
         );
+        let socks_url = format!("socks5h://127.0.0.1:{socks_port}");
+        let http_url = format!("http://127.0.0.1:{http_port}");
+        assert_eq!(result.data["socks_url"], socks_url);
+        assert_eq!(result.data["http_connect_url"], http_url);
+        let list = manager.dispatch(Request::GroupList).await;
+        assert_eq!(list.data[0]["socks_url"], socks_url);
+        assert_eq!(list.data[0]["http_connect_url"], http_url);
+        let payload = |proxy: &str| {
+            let mut client = std::process::Command::new("/usr/bin/curl");
+            client
+                .env_clear()
+                .args([
+                    "--disable",
+                    "--silent",
+                    "--fail",
+                    "--noproxy",
+                    "",
+                    "--max-time",
+                    "5",
+                    "--proto",
+                    "=https",
+                    "--proxy",
+                    proxy,
+                    "--cacert",
+                ])
+                .arg(&cert)
+                .arg(format!("https://fixture.invalid:{tls_port}/payload"));
+            tokio::process::Command::from(client)
+                .kill_on_drop(true)
+                .output()
+        };
+        for proxy in [&socks_url, &http_url] {
+            let response = payload(proxy).await.unwrap();
+            assert!(
+                response.status.success(),
+                "custom HTTP upstream via {proxy}"
+            );
+            assert_eq!(
+                response.stdout,
+                b"TrendProxy TLS payload, not a health check"
+            );
+        }
+
         let repeated = manager
             .dispatch(Request::UpstreamSetRunning {
                 id: "backup".into(),
@@ -1452,8 +1605,77 @@ while True:
                 .ok
         );
         manager.group_tick().await.unwrap();
-        assert!(probe.check(socks_port).await.is_err());
+        for proxy in [&socks_url, &http_url] {
+            let response = payload(proxy).await.unwrap();
+            assert!(
+                !response.status.success(),
+                "stopped group routed via {proxy}"
+            );
+            assert!(response.stdout.is_empty());
+        }
+
+        // Prove the same advertised ports actually restore. A previously
+        // verified, but stopped upstream is not eligible after restart.
         manager.shutdown().await.unwrap();
+        drop(manager);
+        let mut restored = Manager::new(
+            Registry::open(&temp.path().join("state")).unwrap(),
+            Engine::new(PathBuf::from("/bin/false")).unwrap(),
+        );
+        restored.egress_probe = Some(probe);
+        let restored = Arc::new(restored);
+        restored.restore_groups().await;
+        let group = restored.dispatch(Request::GroupList).await;
+        assert_eq!(group.data[0]["listener_active"], true);
+        assert_eq!(group.data[0]["selected"], Value::Null);
+        assert_eq!(group.data[0]["socks_url"], socks_url);
+        assert_eq!(group.data[0]["http_connect_url"], http_url);
+        for proxy in [&socks_url, &http_url] {
+            let response = payload(proxy).await.unwrap();
+            assert!(
+                !response.status.success(),
+                "unverified restart routed via {proxy}"
+            );
+            assert!(response.stdout.is_empty());
+        }
+        assert!(
+            restored
+                .dispatch(Request::UpstreamSetRunning {
+                    id: "primary".into(),
+                    running: true,
+                })
+                .await
+                .ok
+        );
+        restored.group_tick().await.unwrap();
+        // Change the policy explicitly instead of bypassing the persisted
+        // automatic rotation hold-down or waiting a real minute in a test.
+        let configured = restored
+            .dispatch(Request::GroupSet {
+                policy: GroupPolicy {
+                    group: "work".into(),
+                    preferred: Some("upstream:primary".into()),
+                    mode: Mode::Manual,
+                    allow_failover: false,
+                    paused: false,
+                },
+                socks_port,
+                http_port,
+            })
+            .await;
+        assert_eq!(configured.data["selected"], "upstream:primary");
+        for proxy in [&socks_url, &http_url] {
+            let response = payload(proxy).await.unwrap();
+            assert!(
+                response.status.success(),
+                "custom SOCKS upstream via {proxy}"
+            );
+            assert_eq!(
+                response.stdout,
+                b"TrendProxy TLS payload, not a health check"
+            );
+        }
+        restored.shutdown().await.unwrap();
         tasks.shutdown().await;
         child.kill().await.unwrap();
     }

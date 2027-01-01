@@ -4,7 +4,7 @@
 
 TrendProxy keeps independent userspace WireGuard proxy processes behind a private Linux Unix socket or Windows named pipe. Manage a fleet from a responsive terminal dashboard or scriptable CLI, without changing host routes or requiring root.
 
-> **v0.2.0 development candidate.** Linux local tests include three connected encrypted lab peers. The v0.1 base passed native Ubuntu and Windows stock/metrics CI; v0.2 Windows is cross-checked and awaits its own native run. Ubuntu/CachyOS services, provider traffic and 72-hour soak are not yet accepted. See [benchmark and limits](docs/BENCHMARK.md).
+> **v0.2.0 development candidate.** Linux local tests include three connected encrypted lab peers. The v0.2 base passed [native Ubuntu and Windows stock/metrics CI](https://github.com/NirussVn0/trendlyproxy-rust/actions/runs/51458447961). Ubuntu/CachyOS services, provider traffic and 72-hour soak are not yet accepted. See [benchmark and limits](docs/BENCHMARK.md).
 
 ## v0.2 highlights
 
@@ -55,7 +55,7 @@ $tp = "$env:LOCALAPPDATA\Programs\TrendProxy\trendproxy.ps1"
 & $tp
 ```
 
-Per-user installation, no administrator elevation, execution-policy bypass, firewall or PATH changes. Offline artifacts can be installed with `install.ps1` and trusted SHA-256 values. Stop/disable startup explicitly before uninstall. Native Windows execution and lifecycle are still acceptance gates; cross-compilation checks do not prove support.
+Per-user installation, no administrator elevation, execution-policy bypass, firewall or PATH changes. Offline artifacts can be installed with `install.ps1` and trusted SHA-256 values. Stop/disable startup explicitly before uninstall. Native Windows CI has exercised simulated IPC/lifecycle and installer paths; actual provider connectivity on Windows is not verified.
 
 ## Run on Linux
 
@@ -84,7 +84,28 @@ trendproxy logs --group lab
 trendproxy stop --group lab
 ```
 
-Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits the install directory. The MVP requires literal peer endpoint IPs; hostname endpoints and unsupported wg-quick directives are refused rather than triggering hidden host DNS or routing changes. Never commit provider profiles or private keys.
+Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits the install directory. Literal peer IPs work directly. For a hostname endpoint (such as Surfshark), use the explicit provider preview/import pin workflow below. Unsupported wg-quick directives remain refused; no hidden host DNS or routing changes. Never commit provider profiles or private keys.
+
+### Surfshark with a hostname endpoint
+
+Download the WireGuard profile from your own Surfshark account. Obtain the
+server's IP from a trusted provider source; do not send private keys in chat.
+For each hostname endpoint, replace the example host and IP below with your
+verified pair (repeat the flag for multiple hostnames):
+
+```sh
+trendproxy provider preview surfshark /private/profiles --group ai \
+  --endpoint-ip HOST=IP
+trendproxy provider import surfshark /private/profiles --group ai \
+  --endpoint-ip HOST=IP --token PREVIEW_TOKEN
+trendproxy start --group ai
+trendproxy list
+trendproxy test --group ai
+```
+
+The source stays untouched; the managed copy uses the pinned IP. The exact
+source and pins are checked again on confirmation. No automatic host DNS,
+provider API or password login. See [provider safety](docs/GROUPS.md).
 
 ## Operator workflow
 
@@ -108,6 +129,23 @@ Every instance has its own three literal loopback listener ports. `list` disting
 - Private configs and logs, no raw engine diagnostics, no credentials in UI or JSON. A preview expires/rejects changed files or allocations; delete only a stopped instance. Retired IDs are not reused to avoid stale selections targeting another profile.
 - Only localhost listeners. On multi-user hosts, loopback proxy ports are still host-wide; use a trusted single-user machine. No root service, public web API, routing changes or automatic SSH/Tailscale setup.
 - No native compatibility, throughput, leak-free provider session or target performance claims without actual evidence.
+
+## Verify a real connection
+
+Start with one trusted test profile rather than deploying a whole fleet. Keep
+profiles on your own machine outside Git, and use an HTTPS IP-check endpoint
+you own or are authorized to use. The isolated Linux smoke test checks both
+SOCKS5h and HTTP CONNECT, process recovery and durable Stop:
+
+```sh
+python3 scripts/accept-native.py --count 1 --manager /path/to/trendproxy \
+  --engine /path/to/wgproxyrs --profiles /private/one-test-profile \
+  --probe-url https://your-owned-host.example/ip
+```
+
+For an original hostname-based Surfshark profile, append `--provider surfshark --endpoint-ip HOST=IP` with the verified host and IP. One profile cannot demonstrate independence between peers. The default
+three-profile acceptance remains the minimum multi-instance check. See
+[operations](docs/OPERATIONS.md) for exit-IP comparison and safety limits.
 
 ## Development
 

@@ -5,7 +5,9 @@ use crate::registry::providers::{ProviderLabel, ProviderStore};
 mod group_runtime;
 use crate::event_log::{EventLog, EventSink};
 use crate::probe::{Probe, ProbeResult};
-use crate::registry::{AutoRestart, Instance, PreviewTicket, Registry};
+use crate::registry::{
+    AutoRestart, EndpointPinError, EndpointPins, Instance, PreviewTicket, Registry,
+};
 #[cfg(windows)]
 use crate::windows_runtime::{LocalListener, acquire_daemon_lock};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -67,6 +69,13 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(15 * 60);
 const MAX_RECOVERIES: usize = 5;
 const STABLE_PROCESS: Duration = Duration::from_secs(5 * 60);
 
+fn proxy_urls(socks_port: u16, http_port: u16) -> (String, String) {
+    (
+        format!("socks5h://127.0.0.1:{socks_port}"),
+        format!("http://127.0.0.1:{http_port}"),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Selector {
     Id(String),
@@ -90,12 +99,16 @@ pub enum Request {
         path: PathBuf,
         group: String,
         provider: ProviderLabel,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        endpoint_ips: Vec<String>,
     },
     ImportProviderConfirmed {
         path: PathBuf,
         group: String,
         provider: ProviderLabel,
         token: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        endpoint_ips: Vec<String>,
     },
     UpstreamImport {
         path: PathBuf,
@@ -964,10 +977,12 @@ impl Manager {
             .map(|slot| short_lock(&slot.view).clone())
             .unwrap_or_default();
         let tunnel = tunnel_label(view.health.as_ref());
+        let (socks_url, http_connect_url) = proxy_urls(instance.socks_port, instance.http_port);
         json!({
             "id":instance.id,"name":instance.name,"group":instance.group,
             "country":instance.country,"tags":instance.tags,
             "socks_port":instance.socks_port,"http_port":instance.http_port,"info_port":instance.info_port,
+            "socks_url":socks_url,"http_connect_url":http_connect_url,
             "desired_running":instance.desired_running,
             "process":view.process.unwrap_or("stopped"),
             "tunnel":tunnel,"internet":internet_label(view.egress.as_ref(),view.egress_failed),"host_link":view.host_link.label(),
@@ -1513,23 +1528,28 @@ impl Manager {
                         })
                 }
                 Request::PreviewImport { path, group } => {
-                    self.preview_import(path, group, None).await
+                    self.preview_import(path, group, None, &[]).await
                 }
                 Request::PreviewProviderImport {
                     path,
                     group,
                     provider,
-                } => self.preview_import(path, group, Some(provider)).await,
+                    endpoint_ips,
+                } => {
+                    self.preview_import(path, group, Some(provider), &endpoint_ips)
+                        .await
+                }
                 Request::ImportConfirmed { path, group, token } => {
-                    self.confirm_import(path, group, token, None).await
+                    self.confirm_import(path, group, token, None, &[]).await
                 }
                 Request::ImportProviderConfirmed {
                     path,
                     group,
                     provider,
                     token,
+                    endpoint_ips,
                 } => {
-                    self.confirm_import(path, group, token, Some(provider))
+                    self.confirm_import(path, group, token, Some(provider), &endpoint_ips)
                         .await
                 }
                 Request::SetupStatus => {
@@ -1610,14 +1630,19 @@ impl Manager {
         path: PathBuf,
         group: String,
         provider: Option<ProviderLabel>,
+        endpoint_ips: &[String],
     ) -> Result<Reply> {
         ensure!(path.is_absolute(), "import path must be absolute");
+        let pins = match EndpointPins::parse(endpoint_ips) {
+            Ok(pins) => pins,
+            Err(error) => return Ok(Reply::error(preview_error(&error))),
+        };
         let mut pending = self.preview.lock().await;
         *pending = None;
         let path_for_store = path.clone();
         let group_for_store = group.clone();
         match self
-            .store(move |r| r.preview_ticket(&path_for_store, &group_for_store))
+            .store(move |r| r.preview_ticket_with_pins(&path_for_store, &group_for_store, pins))
             .await
         {
             Ok((rows, ticket)) => {
@@ -1644,13 +1669,19 @@ impl Manager {
         group: String,
         token: u64,
         provider: Option<ProviderLabel>,
+        endpoint_ips: &[String],
     ) -> Result<Reply> {
+        let pins = match EndpointPins::parse(endpoint_ips) {
+            Ok(pins) => pins,
+            Err(error) => return Ok(Reply::error(preview_error(&error))),
+        };
         let mut pending = self.preview.lock().await;
         if !pending.as_ref().is_some_and(|p| {
             p.token == token
                 && p.path == path
                 && p.group == group
                 && p.provider == provider
+                && p.ticket.matches_pins(&pins)
                 && p.created.elapsed() <= Duration::from_secs(300)
         }) {
             return Ok(Reply::error("preview expired or replaced; preview again"));
@@ -1816,6 +1847,20 @@ fn internet_label(result: Option<&ProbeResult>, failed: bool) -> &'static str {
     }
 }
 fn preview_error(error: &anyhow::Error) -> &'static str {
+    if let Some(pin_error) = error.downcast_ref::<EndpointPinError>() {
+        return match pin_error {
+            EndpointPinError::Invalid => {
+                "preview rejected: invalid endpoint pin; use --endpoint-ip HOST=IP"
+            }
+            EndpointPinError::Duplicate => "preview rejected: duplicate endpoint pin hostname",
+            EndpointPinError::Missing => {
+                "preview rejected: use provider preview/import with a verified --endpoint-ip HOST=IP"
+            }
+            EndpointPinError::Unused => {
+                "preview rejected: endpoint pin does not match a hostname in the batch"
+            }
+        };
+    }
     let message = error.to_string();
     if message.contains("retired") {
         "preview rejected: retired ID; rename source file"
@@ -3010,6 +3055,7 @@ mod tests {
                 path: path.clone(),
                 group: "lab".into(),
                 provider: ProviderLabel::Mullvad,
+                endpoint_ips: Vec::new(),
             })
             .await;
         assert!(preview.ok);
@@ -3020,7 +3066,8 @@ mod tests {
                     path: path.clone(),
                     group: "lab".into(),
                     provider: ProviderLabel::Proton,
-                    token
+                    token,
+                    endpoint_ips: Vec::new(),
                 })
                 .await
                 .ok
@@ -3042,7 +3089,8 @@ mod tests {
                     path,
                     group: "lab".into(),
                     provider: ProviderLabel::Mullvad,
-                    token
+                    token,
+                    endpoint_ips: Vec::new(),
                 })
                 .await
                 .ok
@@ -3052,6 +3100,78 @@ mod tests {
         assert_eq!(labels.data["wireguard_labels"]["alpha"], "mullvad");
         assert_eq!(labels.data["upstreams"], json!([]));
         assert!(!manager.registry.get("alpha").unwrap().desired_running);
+    }
+
+    #[tokio::test]
+    async fn pinned_provider_preview_revalidates_exact_bytes_and_pins() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Registry::open(&temp.path().join("state")).unwrap();
+        let manager = Arc::new(Manager::new(
+            registry,
+            Engine::new(PathBuf::from("/bin/false")).unwrap(),
+        ));
+        let path = profiles(temp.path(), 9);
+        let source = path.join("alpha.conf");
+        let original = fs::read_to_string(&source)
+            .unwrap()
+            .replace("127.0.0.1:9", "vpn.fixture.invalid:9");
+        fs::write(&source, &original).unwrap();
+        let preview = |ips: &[&str]| {
+            manager.dispatch(Request::PreviewProviderImport {
+                path: path.clone(),
+                group: "lab".into(),
+                provider: ProviderLabel::Surfshark,
+                endpoint_ips: ips.iter().map(|s| s.to_string()).collect(),
+            })
+        };
+        let confirm = |token, ip: &str| {
+            manager.dispatch(Request::ImportProviderConfirmed {
+                path: path.clone(),
+                group: "lab".into(),
+                provider: ProviderLabel::Surfshark,
+                token,
+                endpoint_ips: vec![ip.to_owned()],
+            })
+        };
+        let pin = "VPN.FIXTURE.INVALID.=2001:db8::42";
+        for bad_pins in [
+            vec![],
+            vec!["vpn.fixture.invalid=0.0.0.0"],
+            vec!["vpn.fixture.invalid=2001:db8::42", pin],
+            vec![pin, "unused.fixture.invalid=192.0.2.42"],
+        ] {
+            let rejection = preview(&bad_pins).await;
+            assert!(!rejection.ok);
+            assert!(!rejection.data.to_string().contains("fixture.invalid"));
+        }
+        // A valid pin does not permit wg-quick hooks or activate the tunnel.
+        fs::write(&source, original.replace("[Peer]", "PostUp = true\n[Peer]")).unwrap();
+        assert!(!preview(&[pin]).await.ok);
+        fs::write(&source, &original).unwrap();
+        let dry = preview(&[pin]).await;
+        assert!(dry.ok, "pin preview failed: {:?}", dry.data);
+        assert_eq!(dry.data["rows"].as_array().unwrap().len(), 3);
+        let token = dry.data["token"].as_u64().unwrap();
+        assert!(!confirm(token, "vpn.fixture.invalid=192.0.2.42").await.ok);
+        // Preserve the exact-source guarantee even when replacement yields
+        // the same managed bytes (hostnames compare case-insensitively).
+        fs::write(&source, original.replace("vpn.fixture", "VPN.fixture")).unwrap();
+        assert!(!confirm(token, pin).await.ok);
+        assert!(manager.registry.list().unwrap().is_empty());
+
+        fs::write(&source, &original).unwrap();
+        let token = preview(&[pin]).await.data["token"].as_u64().unwrap();
+        assert!(confirm(token, "vpn.fixture.invalid=2001:db8::42").await.ok);
+        let alpha = manager.registry.get("alpha").unwrap();
+        let copy = fs::read_to_string(&alpha.config_path).unwrap();
+        assert_eq!(
+            copy,
+            original.replace("vpn.fixture.invalid:9", "[2001:db8::42]:9")
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+        assert!(!alpha.desired_running);
+        let labels = manager.dispatch(Request::ProviderList).await;
+        assert_eq!(labels.data["wireguard_labels"]["alpha"], "surfshark");
     }
 
     #[tokio::test]

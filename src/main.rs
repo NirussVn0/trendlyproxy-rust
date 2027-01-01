@@ -168,6 +168,9 @@ enum ProviderCommand {
         dir: PathBuf,
         #[arg(long, default_value = "default")]
         group: String,
+        /// Pin a WireGuard hostname endpoint to a verified IP; repeat for distinct hosts.
+        #[arg(long, value_name = "HOST=IP")]
+        endpoint_ip: Vec<String>,
     },
     Import {
         provider: ProviderArg,
@@ -176,6 +179,9 @@ enum ProviderCommand {
         group: String,
         #[arg(long)]
         token: u64,
+        /// Repeat the endpoint pins used in the preview; TrendProxy performs no DNS.
+        #[arg(long, value_name = "HOST=IP")]
+        endpoint_ip: Vec<String>,
     },
     /// Test through the configured HTTPS probe; only then save the private file.
     UpstreamImport {
@@ -457,21 +463,25 @@ async fn run(cli: Cli) -> Result<bool> {
                 provider,
                 dir,
                 group,
+                endpoint_ip,
             } => Request::PreviewProviderImport {
                 provider: provider.into(),
                 path: std::path::absolute(dir)?,
                 group,
+                endpoint_ips: endpoint_ip,
             },
             ProviderCommand::Import {
                 provider,
                 dir,
                 group,
                 token,
+                endpoint_ip,
             } => Request::ImportProviderConfirmed {
                 provider: provider.into(),
                 path: std::path::absolute(dir)?,
                 group,
                 token,
+                endpoint_ips: endpoint_ip,
             },
             ProviderCommand::UpstreamImport { path } => Request::UpstreamImport {
                 path: std::path::absolute(path)?,

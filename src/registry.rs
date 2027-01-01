@@ -1,5 +1,8 @@
 //! Private, file-backed instance catalog. The daemon owns process and socket
 //! state; the registry only records desired state and reserved port numbers.
+#[path = "endpoint_pins.rs"]
+mod endpoint_pins;
+pub(crate) use endpoint_pins::{EndpointPinError, EndpointPins};
 #[path = "group_store.rs"]
 pub(crate) mod group_store;
 #[path = "providers.rs"]
@@ -194,12 +197,20 @@ pub struct Registry {
 #[derive(PartialEq, Eq)]
 struct ImportPlan {
     entry: Entry,
-    text: String,
+    raw_text: String,
+    normalized: Option<String>,
 }
 // Not serializable or Debug: contains private configuration bytes in memory.
 // Daemon retains at most one outstanding ticket and expires/replaces it.
 pub struct PreviewTicket {
     plans: Vec<ImportPlan>,
+    pins: EndpointPins,
+}
+
+impl PreviewTicket {
+    pub(crate) fn matches_pins(&self, pins: &EndpointPins) -> bool {
+        &self.pins == pins
+    }
 }
 
 impl Registry {
@@ -270,7 +281,9 @@ impl Registry {
     ) -> Result<Vec<Instance>> {
         let _lock = self.lock()?;
         let mut catalog = self.catalog()?;
-        let plans = self.plan_import(&catalog, path, group)?;
+        let default_pins = EndpointPins::default();
+        let pins = ticket.as_ref().map_or(&default_pins, |ticket| &ticket.pins);
+        let plans = self.plan_import(&catalog, path, group, pins)?;
         if let Some(ticket) = ticket {
             ensure!(
                 plans == ticket.plans,
@@ -283,7 +296,8 @@ impl Registry {
             let mut file = copies
                 .create(config_path(&self.root, &plan.entry.id))
                 .context("create private configuration copy (existing files are never replaced)")?;
-            file.write_all(plan.text.as_bytes())
+            let config = plan.normalized.as_ref().unwrap_or(&plan.raw_text);
+            file.write_all(config.as_bytes())
                 .context("write configuration copy")?;
             file.sync_all().context("sync configuration copy")?;
             result.push(plan.entry.view(&self.root));
@@ -302,19 +316,35 @@ impl Registry {
     pub fn preview_dir(&self, path: &Path, group: &str) -> Result<Vec<ImportPreview>> {
         self.preview_ticket(path, group).map(|(rows, _)| rows)
     }
+    #[cfg(test)]
     pub fn preview_ticket(
         &self,
         path: &Path,
         group: &str,
     ) -> Result<(Vec<ImportPreview>, PreviewTicket)> {
-        let _lock = self.lock()?;
-        let catalog = self.catalog()?;
-        let plans = self.plan_import(&catalog, path, group)?;
-        let rows = plans.iter().map(|plan| plan.entry.preview()).collect();
-        Ok((rows, PreviewTicket { plans }))
+        self.preview_ticket_with_pins(path, group, EndpointPins::default())
     }
 
-    fn plan_import(&self, catalog: &Catalog, path: &Path, group: &str) -> Result<Vec<ImportPlan>> {
+    pub(crate) fn preview_ticket_with_pins(
+        &self,
+        path: &Path,
+        group: &str,
+        pins: EndpointPins,
+    ) -> Result<(Vec<ImportPreview>, PreviewTicket)> {
+        let _lock = self.lock()?;
+        let catalog = self.catalog()?;
+        let plans = self.plan_import(&catalog, path, group, &pins)?;
+        let rows = plans.iter().map(|plan| plan.entry.preview()).collect();
+        Ok((rows, PreviewTicket { plans, pins }))
+    }
+
+    fn plan_import(
+        &self,
+        catalog: &Catalog,
+        path: &Path,
+        group: &str,
+        pins: &EndpointPins,
+    ) -> Result<Vec<ImportPlan>> {
         ensure!(valid_label(group), "invalid group label");
         private_dir(&self.root.join(CONFIGS), self.uid)?;
         let remaining = MAX_PROFILES - catalog.entries.len();
@@ -334,13 +364,20 @@ impl Registry {
         }
 
         let mut plans = Vec::with_capacity(inputs.len());
+        let mut used_pins = BTreeSet::new();
         for input in inputs {
             ensure!(
                 !catalog.retired.contains(&input.id),
                 "retired ID; choose a new filename before import"
             );
             ensure!(ids.insert(input.id.clone()), "duplicate instance ID");
-            policy.insert(&input.text)?;
+            let normalized = pins.normalize(&input.text, &mut used_pins)?;
+            let config = normalized.as_ref().unwrap_or(&input.text);
+            ensure!(
+                config.len() <= MAX_CONFIG_BYTES,
+                "normalized profile exceeds size limit"
+            );
+            policy.insert(config)?;
             match fs::symlink_metadata(config_path(&self.root, &input.id)) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => return Err(error).context("check managed configuration destination"),
@@ -362,9 +399,11 @@ impl Registry {
                     desired_running: false,
                     auto_restarts: Vec::new(),
                 },
-                text: input.text,
+                raw_text: input.text,
+                normalized,
             });
         }
+        pins.verify_used(&used_pins)?;
         Ok(plans)
     }
 
