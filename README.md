@@ -1,158 +1,108 @@
-# TrendProxy
+<h1 align="center">TrendProxy</h1>
 
-**Local WireGuard and custom proxy fleet management, in native Rust.**
+<p align="center"><strong>Manage WireGuard tunnels and upstream proxies from one terminal.</strong></p>
 
-TrendProxy keeps independent userspace WireGuard proxy processes behind a private Linux Unix socket or Windows named pipe. Manage a fleet from a responsive terminal dashboard or scriptable CLI, without changing host routes or requiring root.
+<p align="center">
+  <a href="https://github.com/NirussVn0/trendlyproxy-rust/actions/workflows/linux.yml"><img alt="Native x64 verification" src="https://github.com/NirussVn0/trendlyproxy-rust/actions/workflows/linux.yml/badge.svg?branch=main"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.98.1" src="https://img.shields.io/badge/Rust-1.98.1-B7410E?style=flat-square&amp;logo=rust"></a>
+  <a href="#quickstart"><img alt="Linux and Windows x64" src="https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20x64-176B87?style=flat-square"></a>
+  <a href="#verification"><img alt="v0.2.0 development candidate" src="https://img.shields.io/badge/Status-v0.2.0%20candidate-6750A4?style=flat-square"></a>
+</p>
 
-> **v0.2.0 development candidate.** Linux local tests include three connected encrypted lab peers. The v0.2 base passed [native Ubuntu and Windows stock/metrics CI](https://github.com/NirussVn0/trendlyproxy-rust/actions/runs/51458447961). Ubuntu/CachyOS services, provider traffic and 72-hour soak are not yet accepted. See [benchmark and limits](docs/BENCHMARK.md).
+<p align="center"><a href="#quickstart">Quickstart</a> · <a href="#connect-a-proxy">Connect a proxy</a> · <a href="#verification">Verification</a> · <a href="#documentation">Documentation</a></p>
 
-## v0.2 highlights
+<p align="center">
+  <a href="docs/assets/dashboard-120x32.png"><img src="docs/assets/dashboard-120x32.png" alt="TrendProxy terminal dashboard with fleet status and localhost proxy ports" width="840"></a>
+  <br><sub>Actual 120×32 terminal capture from <code>trendproxy tui --demo</code>. Synthetic data, no daemon or network.</sub>
+</p>
 
-- Standard WireGuard imports labeled Surfshark, Mullvad, Proton VPN or custom;
-  an explicit HTTPS probe verifies custom HTTP CONNECT/SOCKS5 before saving.
-- Stable group endpoints, manual/interval/daily/healthy failover, no direct
-  fallback, bounded retry and durable Stop.
-- Guided first-run Setup (**W**), five organized Settings tabs (**6**),
-  keyboard and mouse.
+- **Run independently.** Each WireGuard instance uses a pinned userspace engine. Manage it with the TUI or scriptable CLI, without changing host routes.
+- **Keep a stable client URL.** Expose a group's SOCKS5h and HTTP CONNECT endpoints on localhost; select a member manually or opt into rotation or healthy failover.
+- **Fail closed.** Unverified routes are refused instead of falling back to the host network. Explicit Stop persists across daemon restarts.
 
-See [group routes, provider configs, safety and rollback](docs/GROUPS.md).
-No provider-specific API integration is claimed.
+## Quickstart
 
-## Dashboard
+Install **Rust 1.98.1** and a native C toolchain. The installers are per-user and do not start services or edit `PATH`.
 
-![TrendProxy dashboard, synthetic demo data in a real 120×32 terminal capture](docs/assets/dashboard-120x32.png)
+### Linux x64
 
-![TrendProxy instance detail, synthetic demo data in a real wide terminal capture](docs/assets/detail-160x45.png)
-
-[Compact 80×24](docs/assets/dashboard-80x24.png) · [Wide 160×45](docs/assets/dashboard-160x45.png)
-
-[First-run Setup, 80×24](docs/assets/setup-80x24.png) · [Provider Settings, 120×32](docs/assets/providers-120x32.png) · [Group Settings, 160×45](docs/assets/settings-160x45.png)
-
-Screenshots are from the actual CLI's `tui --demo` mode. Demo data is clearly labeled, never contacts a daemon or starts a tunnel, and unknown metrics remain unknown.
-
-## Quickstart · Linux x64 (Ubuntu / CachyOS / Arch)
-
-Install Rust **1.98.1**, a C build toolchain, GNU coreutils and util-linux. On Ubuntu use your distribution's build-essential packages; CachyOS/Arch use base-devel. From a clean checkout:
+From a trusted checkout, with CA certificates, curl, GNU tar/coreutils/diffutils and util-linux available:
 
 ```sh
+rustup toolchain install 1.98.1 --profile minimal
 ./install.sh --metrics
 "$HOME/.local/bin/trendproxy" doctor
 "$HOME/.local/bin/trendproxy" tui --demo
 ```
 
-Omit `--metrics` for the stock [wgproxyrs 0.3.0](https://github.com/yukiproz/wgproxyrs/tree/d9a042b431b46c78c4f35782f5f4ec14de28e4e1) (MIT). Both variants verify the exact upstream archive SHA-256 and use locked builds; the metrics overlay is separately versioned. For offline installation use `./install.sh --offline MANAGER WGPROXYRS --manager-sha256 HASH --engine-sha256 HASH` with independently verified hashes. `--service` stages a user unit only; no service starts automatically. See [operations](docs/OPERATIONS.md).
+Omit `--metrics` for stock [wgproxyrs 0.3.0](https://github.com/yukiproz/wgproxyrs/tree/d9a042b431b46c78c4f35782f5f4ec14de28e4e1). In the commands below, use `"$HOME/.local/bin/trendproxy"` if that directory is not on your `PATH`.
 
-## Quickstart · Windows x64 (native candidate)
+<details>
+<summary><strong>Windows x64 · PowerShell</strong></summary>
 
-Install Rust **1.98.1**, Git and MSVC x64 Build Tools. From a clean checkout in 64-bit PowerShell:
+Use 64-bit PowerShell with Git and MSVC x64 Build Tools:
 
 ```powershell
+rustup toolchain install 1.98.1 --profile minimal
 .\scripts\build-windows.ps1 -Metrics -Install
 $tp = "$env:LOCALAPPDATA\Programs\TrendProxy\trendproxy.ps1"
 & $tp doctor
 & $tp tui --demo
-.\scripts\windows-daemon.ps1 -Mode Start
-& $tp
 ```
 
-Per-user installation, no administrator elevation, execution-policy bypass, firewall or PATH changes. Offline artifacts can be installed with `install.ps1` and trusted SHA-256 values. Stop/disable startup explicitly before uninstall. Native Windows CI has exercised simulated IPC/lifecycle and installer paths; actual provider connectivity on Windows is not verified.
+Use `& $tp` in place of `trendproxy` below and substitute your Windows paths. Set `$tp` again in each new PowerShell session.
 
-## Run on Linux
+</details>
 
-In one terminal, launch the manager explicitly:
+When ready to connect, start the foreground daemon in one terminal. Replace the example URL with a trusted HTTPS endpoint you own or are authorized to use; it must return one plain IP and contain no credentials. The probe is optional for basic imports, but required for verified custom upstreams and group routing.
 
 ```sh
-"$HOME/.local/bin/trendproxy" daemon
+trendproxy daemon --probe-url 'https://your-owned-host.example/ip'
 ```
 
-In another terminal, open the dashboard (Q detaches without stopping the daemon):
+In another terminal, run `trendproxy` for the dashboard. **W** opens setup for literal-IP profiles, **6** opens settings, **C** shows endpoints and **Q** detaches without stopping the daemon. For rollback, offline installs or background services, see [Operations](docs/OPERATIONS.md).
+
+## Connect a proxy
+
+### WireGuard · Surfshark hostname example
+
+Keep your [manual WireGuard export](docs/GROUPS.md#surfshark-export-with-a-hostname-endpoint) in a private directory outside Git. Replace the example hostname/IP with the exact hostname and its verified IP, and `PREVIEW_TOKEN` with the token from preview. Repeat `--endpoint-ip` for multiple hostnames; literal-IP profiles need no pin.
 
 ```sh
-"$HOME/.local/bin/trendproxy"
-```
-
-Or use the CLI with a directory of your own trusted plain WireGuard profiles:
-
-```sh
-trendproxy preview-import /absolute/path/to/profiles --group lab
-# Use the token from the preview JSON to confirm the exact batch:
-trendproxy import /absolute/path/to/profiles --group lab --token PREVIEW_TOKEN
+trendproxy provider preview surfshark /private/profiles --group work --endpoint-ip gateway.example.invalid=192.0.2.42
+trendproxy provider import surfshark /private/profiles --group work --endpoint-ip gateway.example.invalid=192.0.2.42 --token PREVIEW_TOKEN
+trendproxy start --group work
+trendproxy test --group work
 trendproxy list
-trendproxy start --group lab
-trendproxy test --group lab
-trendproxy logs --group lab
-trendproxy stop --group lab
 ```
 
-Use `~/.local/bin/trendproxy` instead of the short command if your PATH omits the install directory. Literal peer IPs work directly. For a hostname endpoint (such as Surfshark), use the explicit provider preview/import pin workflow below. Unsupported wg-quick directives remain refused; no hidden host DNS or routing changes. Never commit provider profiles or private keys.
+The original profile stays untouched. The private managed copy uses the explicit IP, with no automatic host DNS for the WireGuard endpoint. Provider labels do not imply API integration or provider acceptance.
 
-### Surfshark with a hostname endpoint
+### Custom upstream · SOCKS5 or HTTP CONNECT
 
-Download the WireGuard profile from your own Surfshark account. Obtain the
-server's IP from a trusted provider source; do not send private keys in chat.
-For each hostname endpoint, replace the example host and IP below with your
-verified pair (repeat the flag for multiple hostnames):
+With the probe enabled, create an owner-only TOML file using the [upstream template](docs/GROUPS.md#custom-upstream-router). This example assumes its ID is `office`, its group is `work`, and ports `22000`/`22001` are free.
 
 ```sh
-trendproxy provider preview surfshark /private/profiles --group ai \
-  --endpoint-ip HOST=IP
-trendproxy provider import surfshark /private/profiles --group ai \
-  --endpoint-ip HOST=IP --token PREVIEW_TOKEN
-trendproxy start --group ai
-trendproxy list
-trendproxy test --group ai
+trendproxy provider upstream-import /private/upstream-office.toml
+trendproxy provider upstream-start office
+trendproxy group set work --socks-port 22000 --http-port 22001 --preferred upstream:office
+trendproxy provider list
+trendproxy group list
 ```
 
-The source stays untouched; the managed copy uses the pinned IP. The exact
-source and pins are checked again on confirmation. No automatic host DNS,
-provider API or password login. See [provider safety](docs/GROUPS.md).
+For WireGuard instances, copy `socks_url` or `http_connect_url` from `list`. For groups, copy them from `group list`, for example **`socks5h://127.0.0.1:22000`** or **`http://127.0.0.1:22001`**. Wait for the intended member to be reachable and selected, then test through the actual client; an assigned URL or a handshake alone is not proof of egress. Group listeners are TCP-only and usable by other users on the same host, so use a trusted machine and keep the ports private.
 
-## Operator workflow
+## Verification
 
-| Action | Keyboard |
+**v0.2.0 is a development candidate, not a 1.0 release.** [Native CI on main](https://github.com/NirussVn0/trendlyproxy-rust/actions/runs/53077033514) covers Ubuntu and Windows x64 stock/metrics fixtures. Linux lab tests include three connected WireGuard peers and local HTTPS over authenticated upstreams. Live provider egress, host-wide DNS leak checks, target-machine acceptance and a 72-hour soak remain unverified. Use [native provider acceptance](docs/OPERATIONS.md#native-provider-acceptance-linux) to test an authorized profile on your Linux host.
+
+## Documentation
+
+| Guide | Covers |
 | --- | --- |
-| Fleet / details / logs / health / help / Settings | 1–6, Enter |
-| First-run setup (reopen anytime) | W |
-| Move / select / select visible | ↑ ↓ or j/k, Space, A |
-| Preview/import, edit, delete | N, E, D (confirm) |
-| Start, stop, restart, test | S, X, R, T |
-| Endpoint to copy, filter, logs | C, /, L |
-| Close dialog / detach | Esc / Q |
+| [Operations](docs/OPERATIONS.md) | Installation, service lifecycle, rollback and troubleshooting |
+| [Providers & groups](docs/GROUPS.md) | Profile pins, custom upstreams, client checks and rotation |
+| [Architecture](docs/ARCHITECTURE.md) | Process model and safety boundaries |
+| [Benchmarks](docs/BENCHMARK.md) | Measured lab results, performance targets and open gates |
 
-Mouse clicks and scroll work with the painted selection controls. No network awaits occur in the render loop. The view follows stable IDs across layout/filter changes.
-
-Every instance has its own three literal loopback listener ports. `list` distinguishes desired state, process, handshake and Internet probe; a successful CLI receipt is not proof of Internet access. An explicit `daemon --probe-url https://YOUR-TRUSTED-IP-ENDPOINT/ip` enables an optional HTTPS plain-IP/TTFB check through SOCKS5 hostname resolution only; system curl is required for this optional mode. No default external probe. With stock wgproxyrs traffic is unknown. The opt-in metrics engine exposes inner-IP RX/TX bytes and measured rates; these include protocol overhead and are not application payload or remote delivery acknowledgements. Dashboard CPU %/core uses one logical core as denominator (can exceed 100%); it is not total host utilization.
-
-## Architecture and safety
-
-- Single manager binary, private TOML registry, owner-only Unix socket or locally authenticated Windows named pipe. One foreground external pinned engine per instance. Bounded concurrent starts and recovery; explicit Stop persists even when clients disconnect.
-- Private configs and logs, no raw engine diagnostics, no credentials in UI or JSON. A preview expires/rejects changed files or allocations; delete only a stopped instance. Retired IDs are not reused to avoid stale selections targeting another profile.
-- Only localhost listeners. On multi-user hosts, loopback proxy ports are still host-wide; use a trusted single-user machine. No root service, public web API, routing changes or automatic SSH/Tailscale setup.
-- No native compatibility, throughput, leak-free provider session or target performance claims without actual evidence.
-
-## Verify a real connection
-
-Start with one trusted test profile rather than deploying a whole fleet. Keep
-profiles on your own machine outside Git, and use an HTTPS IP-check endpoint
-you own or are authorized to use. The isolated Linux smoke test checks both
-SOCKS5h and HTTP CONNECT, process recovery and durable Stop:
-
-```sh
-python3 scripts/accept-native.py --count 1 --manager /path/to/trendproxy \
-  --engine /path/to/wgproxyrs --profiles /private/one-test-profile \
-  --probe-url https://your-owned-host.example/ip
-```
-
-For an original hostname-based Surfshark profile, append `--provider surfshark --endpoint-ip HOST=IP` with the verified host and IP. One profile cannot demonstrate independence between peers. The default
-three-profile acceptance remains the minimum multi-instance check. See
-[operations](docs/OPERATIONS.md) for exit-IP comparison and safety limits.
-
-## Development
-
-```sh
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
-```
-
-Native IPC and actual-engine fixtures are explicit opt-in checks. v0.2 adds bounded TCP relay/policy/sidecar and authenticated-probe fixtures; no real provider or target soak is implied. See [architecture](docs/ARCHITECTURE.md), [benchmark protocol and limits](docs/BENCHMARK.md), [operations](docs/OPERATIONS.md) and [AGENTS.md](AGENTS.md).
+For development, see [AGENTS.md](AGENTS.md). More TUI captures: [compact dashboard](docs/assets/dashboard-80x24.png) · [setup](docs/assets/setup-80x24.png) · [provider settings](docs/assets/providers-120x32.png).
